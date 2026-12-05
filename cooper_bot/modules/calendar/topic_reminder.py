@@ -16,6 +16,8 @@ from cooper_bot.modules.ai.feishu_secrets import load_feishu_credentials
 
 TZ = ZoneInfo("Asia/Shanghai")
 FIELDS = ["负责人", "参与人", "完成状态", "立项日期", "结项日期"]
+_PENDING_REVIEW = "已送审待发布"
+_TOPIC_TITLE = "选题名称"
 _NOT_STARTED = "⚠️ 当月尚未立项成员："
 _NOT_COMPLETED = "⏳ 本月尚未完成选题成员："
 
@@ -42,17 +44,22 @@ def render_reports(records, now, members, ministers):
     recent_start = (now - timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
     established, completed, undated = set(), set(), set()
     counts = dict.fromkeys(ministers, 0)
+    completed_count = in_progress_count = 0
     for record in records:
         fields = record["fields"]
         owners = (_people(fields.get("负责人")) | _people(fields.get("参与人"))) & set(members)
         project_date, close_date = _stamp(fields.get("立项日期")), _stamp(fields.get("结项日期"))
         if project_date is not None and month_start <= project_date <= now:
             established.update(owners)
-        if fields.get("完成状态") == "已完成":
+        status = fields.get("完成状态")
+        if status in (_PENDING_REVIEW, "已发布"):
+            completed_count += 1
             if close_date is not None and month_start <= close_date <= now:
                 completed.update(owners)
             elif close_date is None and now.day >= 15:
                 undated.update(owners)
+        elif status == "进行中":
+            in_progress_count += 1
         if owners and project_date is None:
             undated.update(owners)
         created = _stamp(record.get("created_time"))
@@ -75,7 +82,8 @@ def render_reports(records, now, members, ministers):
                      f"🗓️ {recent_start:%Y年%m月%d日}—{now:%Y年%m月%d日 %H:%M}（北京时间）\n"
                      + "\n".join(f"{name}：{count}篇" for name, count in counts.items())
                      + "\n💪 各位部长继续加油，保持选题产出节奏！")
-    return ["\n".join(lines), minister_text]
+    totals_text = f"山下已累计完成选题{completed_count}个，进行中{in_progress_count}个"
+    return ["\n".join(lines), minister_text, totals_text]
 
 
 def _mention_pending_members(message, member_qq):
@@ -96,6 +104,61 @@ def _mention_pending_members(message, member_qq):
             people.append(name)
         lines[i] = label + colon + "、".join(people)
     return "\n".join(lines)
+
+
+def _review_recipients(cfg):
+    roles = cfg.get("review_reminder_qq")
+    if cfg.get("admin_only") is not False or not isinstance(roles, dict):
+        return None
+    recipients = roles.get("scheduler"), roles.get("table_editor")
+    if all(type(qq) is int and qq > 0 for qq in recipients):
+        return recipients
+    return None
+
+
+def _previous_pending_review(state, source):
+    delivery_key = f"group:{source[0]}:0"
+    for day_key in sorted(state, reverse=True):
+        day = state[day_key]
+        review = day.get("review")
+        if review is None:
+            continue
+        if review["source"] != source:
+            break
+        if review["new_count"] and day["deliveries"].get(delivery_key) not in {"sending", "sent", "uncertain"}:
+            continue
+        return set(review["pending_ids"])
+    return None
+
+
+def _review_snapshot(records, source, previous):
+    pending = {record["record_id"]: record["fields"].get(_TOPIC_TITLE) for record in records
+               if record["fields"].get("完成状态") == _PENDING_REVIEW}
+    new_ids = [] if previous is None else [record_id for record_id in pending if record_id not in previous]
+    titles = []
+    for record_id in new_ids[:10]:
+        title = pending[record_id]
+        if isinstance(title, list):
+            title = "".join(part["text"] for part in title
+                            if isinstance(part, dict) and isinstance(part.get("text"), str))
+        title = " ".join(title.split()) if isinstance(title, str) else ""
+        titles.append((title[:77] + "…" if len(title) > 78 else title) or "（未填写选题名称）")
+    return {"source": source, "pending_ids": sorted(pending), "new_count": len(new_ids), "titles": titles}
+
+
+def _render_review_alert(review, recipients):
+    scheduler, table_editor = recipients
+    lines = [
+        f"📝 新增{review['new_count']}条「{_PENDING_REVIEW}」选题",
+        f"[CQ:at,qq={scheduler}] 请安排发布档期",
+        f"[CQ:at,qq={table_editor}] 请更新表格状态",
+    ]
+    for title in review["titles"]:
+        safe_title = title.replace("&", "&amp;").replace("[", "&#91;").replace("]", "&#93;")
+        lines.append(f"· {safe_title}")
+    if review["new_count"] > len(review["titles"]):
+        lines.append(f"另有{review['new_count'] - len(review['titles'])}条，详见选题表")
+    return "\n\n" + "\n".join(lines)
 
 
 class TopicReminderService:
@@ -145,13 +208,14 @@ class TopicReminderService:
             if not isinstance(token, str) or not token:
                 raise RuntimeError("missing feishu topic access token")
             records, pages = {}, set()
+            field_names = [*FIELDS, _TOPIC_TITLE] if _review_recipients(cfg) else FIELDS
             page_token = None
             while True:
                 path = f"bitable/v1/apps/{app}/tables/{table}/records/search?page_size=500"
                 if page_token:
                     path += "&page_token=" + quote(page_token, safe="")
                 payload = await self._request(session, path, {
-                    "field_names": FIELDS, "automatic_fields": True}, token)
+                    "field_names": field_names, "automatic_fields": True}, token)
                 data = payload.get("data")
                 if not isinstance(data, dict) or not isinstance(data.get("items"), list):
                     raise ValueError("invalid topic records response")
@@ -167,15 +231,19 @@ class TopicReminderService:
                     raise ValueError("incomplete topic pagination")
                 pages.add(page_token)
 
-    async def generate(self, cfg, now):
+    async def _read_records(self, cfg):
+        async with asyncio.timeout(180):
+            return await self.fetch_records(cfg)
+
+    async def generate(self, cfg, now, *, records=None):
         rosters = []
         for key in ("members", "ministers"):
             names = cfg.get(key)
             if not isinstance(names, list) or not names or any(not isinstance(n, str) or not n.strip() for n in names):
                 raise ValueError("invalid topic roster")
             rosters.append(list(dict.fromkeys(n.strip() for n in names)))
-        async with asyncio.timeout(180):
-            records = await self.fetch_records(cfg)
+        if records is None:
+            records = await self._read_records(cfg)
         return render_reports(records, now, *rosters)
 
     async def check_once(self, api, now):
@@ -193,10 +261,20 @@ class TopicReminderService:
             if not targets:
                 raise ValueError("missing topic reminder admins")
             state = self._load(self.state_path)
-            day = state.get(now.date().isoformat())
-            if day is None:
-                day = {"messages": await self.generate(cfg, now), "deliveries": {}}
-                state[now.date().isoformat()] = day
+            day_key = now.date().isoformat()
+            day = state.get(day_key)
+            recipients = _review_recipients(cfg)
+            source = [cfg["group_id"], cfg.get("app_token"), cfg.get("table_id")] if recipients else None
+            if day is None or (recipients and "review" not in day):
+                records = await self._read_records(cfg) if recipients else None
+                previous = None
+                if day is None:
+                    day = {"messages": await self.generate(cfg, now, records=records), "deliveries": {}}
+                    if recipients:
+                        previous = _previous_pending_review(state, source)
+                if recipients:
+                    day["review"] = _review_snapshot(records, source, previous)
+                state[day_key] = day
                 self._save(state)
             for scene, target in targets:
                 for part, message in enumerate(day["messages"]):
@@ -209,8 +287,12 @@ class TopicReminderService:
                         if scene == "private":
                             result = await api.send_private_msg(target, message)
                         else:
-                            if part == 0 and now.day >= 16:
-                                message = _mention_pending_members(message, cfg.get("member_qq"))
+                            if part == 0:
+                                if now.day >= 16:
+                                    message = _mention_pending_members(message, cfg.get("member_qq"))
+                                review = day.get("review")
+                                if recipients and review and review["source"] == source and review["new_count"]:
+                                    message += _render_review_alert(review, recipients)
                             result = await api.send_group_msg(target, message)
                     except Exception:
                         day["deliveries"][key] = "uncertain"
