@@ -30,6 +30,7 @@ from cooper_bot.modules.ai.search_bridge import start_kimi_search_bridge
 from cooper_bot.modules.calendar.daily_calendar import DailyCalendarService
 from cooper_bot.modules.calendar.editor_duty import EditorDutyService
 from cooper_bot.modules.calendar.group_speech import GroupSpeechService
+from cooper_bot.modules.calendar.submission import GROUP_ID as SUBMISSION_GROUP_ID, SubmissionService
 from cooper_bot.modules.calendar.topic_reminder import TopicReminderService
 from cooper_bot.modules.history.historysvc import MessageHistoryService
 from cooper_bot.modules.email_notify.mail_notify import EmailNotifyService
@@ -199,6 +200,14 @@ async def run_forever():
     except Exception as e:
         editor_duty_service = None
         log.warning(f"编辑值班提醒初始化失败: {type(e).__name__}")
+    submission_service = None
+    if editor_duty_service is not None and editor_duty_service.group_id == SUBMISSION_GROUP_ID:
+        submission_service = SubmissionService(log, editor_duty=editor_duty_service, history=history_service,
+                                               gateway=aisvc.gateway, vision=vision_skill)
+        if submission_service.mode == "admin":
+            log.info(f"投稿线索管理员测试模式，接收人数={len(submission_service.admins)}")
+        elif submission_service.mode == "editors":
+            log.info("投稿线索按排班私聊当值编辑")
 
     search_bridge = None
     try:
@@ -217,6 +226,7 @@ async def run_forever():
             editor_duty_service=editor_duty_service,
             speech_service=speech_service,
             topic_reminder_service=topic_reminder_service,
+            submission_service=submission_service,
         )
     finally:
         await _cleanup_runtime(log, search_bridge, aisvc)
@@ -236,6 +246,7 @@ async def _run_bot_loop(
     editor_duty_service=None,
     speech_service=None,
     topic_reminder_service=None,
+    submission_service=None,
 ):
     global _POST_SYNC_TASK
 
@@ -308,6 +319,8 @@ async def _run_bot_loop(
                 history_service = getattr(aisvc, "message_history", None)
                 if history_service is not None:
                     history_service.on_connect()
+                if submission_service is not None:
+                    submission_service.on_connect()
                 logsvc = LogService(LOG_DIR, log)
                 dispatch_sem = asyncio.Semaphore(MAX_DISPATCH_CONCURRENCY)
                 conv_locks: Dict[str, asyncio.Lock] = {}
@@ -482,6 +495,8 @@ async def _run_bot_loop(
                                 speech_observation = asyncio.create_task(_observe_speech(data))
                                 inflight.add(speech_observation)
                                 speech_observation.add_done_callback(lambda t: inflight.discard(t))
+                            if submission_service is not None:
+                                submission_service.observe_event(api, data)
                             if _observe_chat_stream(aisvc, vision_skill, data):
                                 continue
 
@@ -517,6 +532,8 @@ async def _run_bot_loop(
                             )
                             continue
                 finally:
+                    if submission_service is not None:
+                        await submission_service.close()
                     if topic_reminder_task is not None:
                         topic_reminder_task.cancel()
                         await asyncio.gather(topic_reminder_task, return_exceptions=True)

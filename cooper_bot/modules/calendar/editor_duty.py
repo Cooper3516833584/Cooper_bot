@@ -72,6 +72,7 @@ class EditorDutyService:
         self._lock = asyncio.Lock()
         self._forwards = {}
         self._check_retries = {}
+        self.submission_delivery = cfg.get("submission_delivery", "admin")
 
     @staticmethod
     def _load_json(path, default):
@@ -296,6 +297,23 @@ class EditorDutyService:
         except Exception:
             return None
 
+    async def editors_on_duty(self, api, day, *, slot=None, cfg=None):
+        if cfg is None:
+            cfg = self._config()
+        members = _data(await api.get_group_member_list(self.group_id))
+        if not isinstance(members, list):
+            return None
+        entry = self._state["days"].get(day.isoformat(), {})
+        substitute = entry.get("morning_editor", entry.get("morning", {})).get("user_id") if slot == "evening" else None
+        excluded = {int(uid) for uid in cfg.get("excluded_editor_ids", [])}
+        if substitute in excluded:
+            substitute = None
+        return {int(member["user_id"]) for member in members if member.get("user_id")
+                and int(member["user_id"]) not in excluded
+                and (int(member["user_id"]) == substitute if substitute and substitute != self.publisher_id
+                     else editor_on_duty(str(member.get("card") or ""), day,
+                                         date.fromisoformat(cfg["odd_week_monday"])))}
+
     async def check_once(self, api, now):
         cfg = self._config()
         if not cfg.get("enabled", False) or not self.group_id or not self.publisher_id:
@@ -340,21 +358,12 @@ class EditorDutyService:
                     continue
                 if published is None:
                     self.log.warning("编辑值班检查：空间暂不可读，本次按群内稿件判断")
-                members = _data(await api.get_group_member_list(self.group_id))
-                if not isinstance(members, list):
+                ids = await self.editors_on_duty(api, day, slot=slot, cfg=cfg)
+                if ids is None:
                     checks[slot] = "unknown"
                     self._save()
                     self.log.warning("编辑值班检查未完成：群成员读取失败")
                     continue
-                substitute = entry.get("morning_editor", entry.get("morning", {})).get("user_id") if slot == "evening" else None
-                excluded = {int(uid) for uid in cfg.get("excluded_editor_ids", [])}
-                if substitute in excluded:
-                    substitute = None
-                ids = {int(member["user_id"]) for member in members if member.get("user_id")
-                       and int(member["user_id"]) not in excluded
-                       and (int(member["user_id"]) == substitute if substitute and substitute != self.publisher_id
-                            else editor_on_duty(str(member.get("card") or ""), day,
-                                                date.fromisoformat(cfg["odd_week_monday"])))}
                 if not ids:
                     checks[slot] = "no_editor"
                     self._save()
