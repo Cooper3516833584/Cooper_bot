@@ -923,6 +923,8 @@ class HandinService:
             url: str,
             expected_size: Optional[int] = None,
             timeout: float = 180.0,
+            *,
+            require_complete: bool = False,
     ) -> Tuple[bool, str, Optional[Path]]:
         """保存私聊文件到 inbox。
 
@@ -939,6 +941,8 @@ class HandinService:
             return False, "文件缺少下载链接（url）。", None
 
         user_dir = self.inbox_dir / str(int(user_id))
+        if require_complete and user_dir.resolve() != self.inbox_dir.resolve() / str(int(user_id)):
+            return False, "离线文件收件目录无效。", None
         user_dir.mkdir(parents=True, exist_ok=True)
 
         # 生成唯一目标路径
@@ -962,14 +966,18 @@ class HandinService:
                 if raw.startswith(cdir + "/") or raw == cdir:
                     rel = raw[len(cdir):].lstrip("/")
                     src = temp_dir / rel
+                elif require_complete:
+                    return False, "离线文件来源不在 NapCat 缓存目录。", None
                 else:
                     # 兜底：按 basename 在 temp 目录找
                     src = temp_dir / Path(raw).name
 
+                if require_complete and not src.resolve().is_relative_to(temp_dir.resolve()):
+                    return False, "离线文件来源不在 NapCat 缓存目录。", None
                 # NapCat 事件有时早于缓存落盘，给几秒等待并做一次模糊匹配兜底
                 deadline = time.time() + 8.0
                 while not (src.exists() and src.is_file()):
-                    alt = self._pick_latest_temp_match(temp_dir, Path(raw).name, fname)
+                    alt = None if require_complete else self._pick_latest_temp_match(temp_dir, Path(raw).name, fname)
                     if alt is not None:
                         src = alt
                         break
@@ -977,6 +985,8 @@ class HandinService:
                         break
                     time.sleep(0.4)
 
+                if require_complete and not src.resolve().is_relative_to(temp_dir.resolve()):
+                    return False, "离线文件来源不在 NapCat 缓存目录。", None
                 if not src.exists() or not src.is_file():
                     if not temp_dir.exists():
                         return False, f"下载文件失败：NapCat 本地缓存目录不存在：{temp_dir}（请检查 NAPCAT_TEMP_HOST_DIR）", None
@@ -994,10 +1004,20 @@ class HandinService:
                             pass
                     break
 
-                shutil.copy2(src, dst)
+                if require_complete:
+                    dst_part.unlink(missing_ok=True)
+                    shutil.copyfile(src, dst_part)
+                    if expected_size and dst_part.stat().st_size != expected_size:
+                        dst_part.unlink()
+                        return False, "离线文件大小与原消息不符。", None
+                    os.replace(dst_part, dst)
+                else:
+                    shutil.copy2(src, dst)
                 size = dst.stat().st_size
                 return True, f"已收到文件：{dst.name}（{size} bytes，本地缓存拷贝）", dst
             except Exception as e:
+                if require_complete:
+                    dst_part.unlink(missing_ok=True)
                 return False, f"下载文件失败：本地缓存拷贝异常：{e}", None
 
         # -------- 3) http/https 下载 --------
@@ -1030,6 +1050,9 @@ class HandinService:
                         # 如果 expected_size 已知，且一直几乎不增长，也可以给时间让网络缓冲
                         # 这里不主动中断，只做稳妥写入
 
+                if require_complete and expected_size and downloaded != expected_size:
+                    dst_part.unlink()
+                    return False, "离线文件大小与原消息不符。", None
                 # 下载完成后改名
                 os.replace(dst_part, dst)
 

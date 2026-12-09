@@ -7,6 +7,8 @@ import pytest
 
 import client
 from cooper_bot.core.onebot import OneBotAPI
+from cooper_bot.modules.history.historysvc import MessageHistoryService
+from cooper_bot.modules.history.recovery_store import RecoveryStore
 from test.unit.test_onebot_message_context import _service, event
 
 
@@ -114,6 +116,63 @@ async def test_ws_observes_before_routing_skips_self_and_rebinds_ack_after_recon
     assert topic_connections == apis and topic_closed == apis
     assert service.find_chat_message_by_msg_id("group:20001", "ack0")
     assert service.find_chat_message_by_msg_id("group:20001", "ack1")
+
+
+async def test_restarted_ws_routes_new_offline_command_but_never_reruns_answered_command(tmp_path, monkeypatch):
+    now = [10000]
+    monkeypatch.setattr("time.time", lambda: now[0])
+    path = tmp_path / "qq.sqlite3"
+    answered = event(mid="answered", message="/ping")
+    answered["time"] = now[0]
+    first_store = RecoveryStore(path)
+    assert await first_store.claim(90001, "group:20001", "message", "answered", now[0])
+    await first_store.complete(90001, "group:20001", "message", "answered")
+    now[0] += 86400
+    missed = event(mid="missed", message="/find homework")
+    missed["time"] = now[0] - 3600
+    sensitive = event(mid="sensitive", message="/get 1")
+    sensitive["time"] = now[0] - 3500
+    finished = asyncio.Event()
+    seen = []
+
+    class ReplayWS:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): return False
+
+        async def __aiter__(self):
+            for item in (answered, missed, missed, sensitive):
+                yield json.dumps(item)
+            await asyncio.wait_for(finished.wait(), 5)
+            raise asyncio.CancelledError
+
+    async def dispatch(**kwargs):
+        data = kwargs["evt"]
+        seen.append((data["message_id"], data.get("_qq_replayed")))
+        if data["message_id"] == "sensitive":
+            finished.set()
+
+    async def scheduler(*_):
+        await asyncio.Event().wait()
+
+    service = _service()
+    service.message_history = MessageHistoryService(store=RecoveryStore(path))
+    service.load_kimi_capability_cache = AsyncMock(return_value=SimpleNamespace(public_forbidden_tools_blocked=True))
+    service.bootstrap_sync = AsyncMock()
+    service.bootstrap_post_startup_sync = AsyncMock()
+    monkeypatch.setattr(client.websockets, "connect", lambda *args, **kw: ReplayWS())
+    monkeypatch.setattr(client, "dispatch", dispatch)
+    monkeypatch.setattr(client, "_POST_SYNC_TASK", None)
+    monkeypatch.setattr(client, "QQ_RECOVERY_GROUP_IDS", "")
+    monkeypatch.setattr(client, "QQ_RECOVERY_PRIVATE_IDS", "")
+    with pytest.raises(asyncio.CancelledError):
+        await client._run_bot_loop(
+            aisvc=service, vision_skill=None, filesvc=SimpleNamespace(build_find_index=lambda: {}), state=client.BotState(),
+            perm=SimpleNamespace(get_level=lambda _: 1, touch_group_speaker=Mock()),
+            handin=SimpleNamespace(scheduler_loop=scheduler), calendar_service=SimpleNamespace(scheduler_loop=scheduler),
+            email_notify_service=SimpleNamespace(scheduler_loop=scheduler),
+        )
+    await client._POST_SYNC_TASK
+    assert seen == [("missed", "query"), ("sensitive", "confirm")]
 
 
 @pytest.mark.asyncio

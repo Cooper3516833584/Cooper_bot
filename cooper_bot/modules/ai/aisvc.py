@@ -112,7 +112,7 @@ class AIService:
     }
     _ALLOWED_SUFFIXES = {".pdf", ".doc", ".docx", ".ppt", ".pptx"}
     _EBOOK_SUFFIXES = {".epub", ".mobi"}
-    _CHAT_CONTEXT_TTL_SECONDS = 30.0 * 60.0
+    _CHAT_CONTEXT_TTL_SECONDS = core_config.CHAT_CONTEXT_RETENTION_SECONDS
     _CHAT_CONTEXT_MAX_MESSAGES = 300
     _CHAT_TEMPERATURE = 0.65
     _AUTO_ORGANIZE_TBD_DIRNAME = "TBD"
@@ -3242,14 +3242,15 @@ class AIService:
                 self._chat_sessions.pop(session_key, None)
                 self.log.warning(f"AI chat context invalid message item, reset: session={session_key[:80]}")
                 return []
-            out.append(normalized)
+            if float(normalized.get("_event_time", last_active_ts)) >= now_ts - self._CHAT_CONTEXT_TTL_SECONDS:
+                out.append(normalized)
 
         checked = self._validate_and_trim_chat_history(out)
         if checked is None:
             self._chat_sessions.pop(session_key, None)
             self.log.warning(f"AI chat context invalid message structure, reset: session={session_key[:80]}")
             return []
-        if len(checked) != len(out):
+        if len(checked) != len(raw_messages):
             self._chat_sessions[session_key] = dict(entry, messages=checked, last_active_ts=last_active_ts)
         return checked
 

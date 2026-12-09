@@ -79,7 +79,7 @@ def build_ctx(evt: dict, perm: Optional[PermService] = None) -> Optional[Ctx]:
 
     # === 权限库规则 ===
     # 需求：在 bot 加入的所有群里，只要发过言，就至少 level=1
-    if perm and scene == "group":
+    if perm and scene == "group" and not evt.get("_qq_replayed"):
         perm.touch_group_speaker(user_id)
 
     # level

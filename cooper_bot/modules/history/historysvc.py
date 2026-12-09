@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
-from cooper_bot.modules.ai.message_context import message_id, positive_id
+from cooper_bot.modules.ai.message_context import message_id, positive_id, session_key_from_onebot_event
+from cooper_bot.core.config import CHAT_CONTEXT_RETENTION_SECONDS
 
 
 @dataclass(frozen=True)
@@ -18,11 +20,11 @@ class HistoryResult:
 
 
 class MessageHistoryService:
-    """Fetch history without dispatching messages or persisting their contents."""
+    """Fetch verified history and apply short-term context boundaries."""
 
     _CONTEXT_TIMEOUT_SECONDS = 8.0
 
-    def __init__(self, *, state_path=None):
+    def __init__(self, *, state_path=None, store=None):
         self._locks = {}
         self._contexts = OrderedDict()
         self._context_locks = {}
@@ -32,6 +34,7 @@ class MessageHistoryService:
         self._fences = None
         self._owners = {}
         self._state_lock = asyncio.Lock()
+        self.store = store
 
     async def _load_fences(self):
         if self._fences is None:
@@ -54,7 +57,7 @@ class MessageHistoryService:
     async def _save_state(self):
         if self._state_path is None:
             return
-        floor = time.time() - 1800
+        floor = time.time() - CHAT_CONTEXT_RETENTION_SECONDS
         data = {"boundaries": {key: stamp for key, stamp in self._fences.items() if stamp >= floor},
                 "owners": {key: value for key, value in self._owners.items() if value[1] >= floor}}
         def save():
@@ -65,14 +68,20 @@ class MessageHistoryService:
         await asyncio.to_thread(save)
 
     async def record_delivery(self, identity, mid):
+        target = identity.group_id if identity.scene == "group" else identity.actor_user_id
+        await self.record_owner(identity.bot_id, identity.scene, target, mid, identity.actor_user_id)
+
+    async def record_owner(self, bot, scene, target, mid, actor):
         if not message_id(mid):
             return
         await self._load_fences()
-        target = identity.group_id if identity.scene == "group" else identity.actor_user_id
-        key = f"{identity.bot_id}:{identity.scene}:{target}:{mid}"
+        key = f"{bot}:{scene}:{target}:{mid}"
         async with self._state_lock:
-            self._owners = {key: value for key, value in self._owners.items() if value[1] >= time.time() - 1800}
-            self._owners[key] = [identity.actor_user_id, time.time()]
+            floor = time.time() - CHAT_CONTEXT_RETENTION_SECONDS
+            if (current := self._owners.get(key)) and current[0] == actor and current[1] >= floor:
+                return
+            self._owners = {key: value for key, value in self._owners.items() if value[1] >= floor}
+            self._owners[key] = [actor, time.time()]
             await self._save_state()
 
     def message_owner(self, event):
@@ -80,7 +89,7 @@ class MessageHistoryService:
         target = event.get("group_id") if scene == "group" else event.get("target_id")
         key = f"{event.get('self_id')}:{scene}:{target}:{event.get('message_id')}"
         value = self._owners.get(key)
-        return positive_id(value[0]) if value and value[1] >= time.time() - 1800 else None
+        return positive_id(value[0]) if value and value[1] >= time.time() - CHAT_CONTEXT_RETENTION_SECONDS else None
 
     async def forget_context(self, identity):
         await self._load_fences()
@@ -92,6 +101,8 @@ class MessageHistoryService:
             self._fences[key] = time.time()
             self._contexts.clear()
             await self._save_state()
+            if self.store is not None and identity.profile != "admin":
+                await self.store.forget_context(identity.bot_id, identity.scene, target, self._fences[key])
 
     async def filter_context(self, identity, rows):
         if identity is None:
@@ -101,7 +112,26 @@ class MessageHistoryService:
         scope = f"{identity.bot_id}:{identity.scene}:{target}"
         fence = max(self._fences.get(scope, 0), self._fences.get(f"{scope}:admin:{identity.actor_user_id}", 0)
                     if identity.profile == "admin" else 0)
-        return [row for row in rows if not fence or float(row.get("_history_time") or row.get("_event_time") or 0) > fence]
+        floor = time.time() - CHAT_CONTEXT_RETENTION_SECONDS
+        return [row for row in rows if (stamp := float(row.get("_history_time") or row.get("_event_time") or 0)) >= floor
+                and (not fence or stamp > fence)]
+
+    async def observe_context(self, event, *, confirmed_send=False):
+        if self.store is None or event.get("post_type") not in ("message", "message_sent"):
+            return True
+        session = session_key_from_onebot_event(event)
+        bot = positive_id(event.get("self_id"))
+        stamp = positive_id(event.get("time"))
+        if not session or not bot or not stamp:
+            return True
+        if stamp < max(time.time() - CHAT_CONTEXT_RETENTION_SECONDS, await self.store.context_floor()):
+            return False
+        await self._load_fences()
+        async with self._state_lock:
+            if stamp > self._fences.get(f"{bot}:{session}", 0):
+                await self.store.observe(event, confirmed_send=confirmed_send)
+                return True
+        return False
 
     def on_connect(self):
         self._generation += 1
@@ -227,35 +257,53 @@ class MessageHistoryService:
         if scene not in ("group", "private") or not bot or not target or (scene == "private" and target == bot):
             return []
         limit = min(300, max(0, int(max_messages)))
-        ttl = min(1800.0, max(0.0, float(ttl_seconds)))
+        ttl = min(CHAT_CONTEXT_RETENTION_SECONDS, max(0.0, float(ttl_seconds)))
         if not limit or not ttl:
             return []
         await self._load_fences()
         upper = min(positive_id(evt.get("time")) or int(time.time()), int(time.time()))
         scope = f"{bot}:{scene}:{target}"
-        lower = max(upper - ttl, self._fences.get(scope, 0),
+        lower = max(time.time() - ttl, self._fences.get(scope, 0),
                     self._fences.get(f"{scope}:admin:{actor_id}", 0) if actor_id else 0)
         if lower >= upper:
             return []
         key = (bot, scene, target, actor_id)
         cached = self._contexts.get(key)
+        local, start = await self.store.context(bot, scene, target, lower, upper, limit) if self.store else ([], 0)
+        # At migration older clear boundaries may already have expired under the old TTL.
+        remote_lower = max(lower, start - 1800) if start else lower
         # A cache fetched for a later request cannot supply an older queued turn.
         if cached and cached[0] > time.monotonic() and cached[1] <= upper:
             self._contexts.move_to_end(key)
-            return [row for row in cached[2] if lower <= row["time"] < upper][-limit:]
+            return self._merge_context(local, cached[2], lower, upper, limit)
+        if remote_lower >= upper:
+            return local
         generation = self._generation
         try:
             result = await asyncio.wait_for(self.fetch(
-                api, scene=scene, target_id=target, lower=lower, upper=upper,
-                limit=limit, bot_id=bot, max_pages=20), timeout=self._CONTEXT_TIMEOUT_SECONDS)
+                api, scene=scene, target_id=target, lower=remote_lower, upper=upper,
+                limit=limit, bot_id=bot, max_pages=20),
+                timeout=self._CONTEXT_TIMEOUT_SECONDS * (0.8 if local else 1))
         except (TimeoutError, OSError):
             result = HistoryResult(False)
         if generation != self._generation:
-            return []
+            return local
         rows = list(result.messages)
-        # Retry incomplete/failed retrieval sooner; contents remain memory-only.
+        if self.store is not None and rows:
+            try:
+                async with self._state_lock:
+                    fence = self._fences.get(scope, 0)
+                    await self.store.observe_batch(row for row in rows if row["time"] > fence)
+            except (OSError, sqlite3.Error):
+                pass
+        # Retry incomplete or failed retrieval sooner.
         self._cache_context(key, upper, rows, 300 if result.complete or len(rows) == limit else 15)
-        return rows
+        return self._merge_context(local, rows, lower, upper, limit)
+
+    @staticmethod
+    def _merge_context(local, remote, lower, upper, limit):
+        rows = {str(row["message_id"]): row for row in (*local, *remote) if lower <= row["time"] < upper}
+        return sorted(rows.values(), key=lambda row: row["time"])[-limit:]
 
     def _cache_context(self, key, upper, rows, seconds):
         self._contexts[key] = (time.monotonic() + seconds, upper, rows)

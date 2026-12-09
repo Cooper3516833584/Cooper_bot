@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from cooper_bot.modules.history.historysvc import MessageHistoryService
+from cooper_bot.modules.history.recovery_store import RecoveryStore
 from cooper_bot.modules.ai.message_context import normalize_onebot_event
 
 
@@ -26,6 +27,35 @@ def api(*pages):
 @pytest.fixture(autouse=True)
 def clock(monkeypatch):
     monkeypatch.setattr("cooper_bot.modules.history.historysvc.time.time", lambda: 1000)
+
+
+async def test_disk_context_rolls_by_message_time_and_survives_restart(tmp_path, monkeypatch):
+    now = [1000]
+    monkeypatch.setattr("cooper_bot.modules.history.historysvc.time.time", lambda: now[0])
+    path = tmp_path / "recovery.sqlite3"
+    service = MessageHistoryService(store=RecoveryStore(path))
+    await service.observe_context(event(1, 900, message="旧消息"))
+    await service.observe_context(event(2, 950, message="新消息"))
+    await service.observe_context(event(3, 950, target=21))
+    restored = MessageHistoryService(store=RecoveryStore(path))
+    now[0] = 900 + 259201
+    unavailable = SimpleNamespace(call=AsyncMock(side_effect=OSError))
+    rows = await restored.context(unavailable, event(100, now[0]), max_messages=300, ttl_seconds=259200)
+    assert [row["message_id"] for row in rows] == ["2"]
+    assert normalize_onebot_event(rows[0])[1]["content"] == "新消息"
+
+
+async def test_migration_does_not_read_past_legacy_boundary(tmp_path, monkeypatch):
+    monkeypatch.setattr("cooper_bot.modules.history.historysvc.time.time", lambda: 10000)
+    service = MessageHistoryService(store=RecoveryStore(tmp_path / "recovery.sqlite3"))
+    current = event(100, 10000)
+    assert not await service.observe_context(event(1, 8000))
+    client = api([event(1, 8000), event(2, 9000)])
+    rows = await service.context(client, current, max_messages=300, ttl_seconds=259200)
+    assert [row["message_id"] for row in rows] == [2]
+    restarted = MessageHistoryService(store=RecoveryStore(tmp_path / "recovery.sqlite3"))
+    rows = await restarted.context(api([]), current, max_messages=300, ttl_seconds=259200)
+    assert [str(row["message_id"]) for row in rows] == ["2"]
 
 
 async def test_shared_pagination_filters_bounds_and_keeps_payload_out_of_counting():

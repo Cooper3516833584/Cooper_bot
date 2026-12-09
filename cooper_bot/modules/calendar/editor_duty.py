@@ -12,10 +12,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from cooper_bot.core.config import EDITOR_DUTY_CONFIG_PATH, STATE_DIR, TIMEZONE
+from cooper_bot.modules.ai.message_context import is_self_message
 
 
 _TZ = ZoneInfo(TIMEZONE)
 _SLOTS = {"morning": (9, 0, "早安"), "evening": (22, 55, "晚安")}
+_REMINDER_WINDOW = timedelta(minutes=30)
 _CARD = re.compile(r"(?:周|星期)\s*([一二三四五六日天])\s*([SD]+)(?![A-Za-z])", re.I)
 _GREETING_TITLE = re.compile(r"^\s*#(早安华中大|午安华中大|晚安华中大)#")
 
@@ -72,6 +74,7 @@ class EditorDutyService:
         self._lock = asyncio.Lock()
         self._forwards = {}
         self._check_retries = {}
+        self._recovery_generation = 0
         self.submission_delivery = cfg.get("submission_delivery", "admin")
 
     @staticmethod
@@ -165,18 +168,19 @@ class EditorDutyService:
         kinds, complete = await self._forward_kinds(api, evt)
         uid = int(evt.get("user_id") or evt.get("sender", {}).get("user_id") or 0)
         stamp = int(evt.get("time") or 0)
-        entry = self._day(day)
         changed = False
         for slot in kinds:
-            if greeting_day(stamp, slot) != day:
+            slot_day = greeting_day(stamp, slot)
+            if slot_day not in (day, day - timedelta(days=1)):
                 continue
+            entry = self._day(slot_day)
             previous = entry.get(slot, {})
-            if stamp >= previous.get("time", 0) and uid > 0:
+            if uid > 0 and (stamp, uid) > (previous.get("time", 0), previous.get("user_id", 0)):
                 entry[slot] = {"user_id": uid, "time": stamp}
                 changed = True
             if slot == "morning" and uid > 0 and uid != self.publisher_id:
                 editor = entry.get("morning_editor", {})
-                if stamp >= editor.get("time", 0):
+                if (stamp, uid) > (editor.get("time", 0), editor.get("user_id", 0)):
                     entry["morning_editor"] = {"user_id": uid, "time": stamp}
                     changed = True
         if changed:
@@ -186,10 +190,15 @@ class EditorDutyService:
     async def observe_event(self, api, evt):
         if (evt.get("post_type") != "message" or evt.get("message_type") != "group"
                 or not self.group_id or not self.publisher_id
-                or str(evt.get("group_id")) != str(self.group_id) or not self._config().get("enabled", False)):
+                or str(evt.get("group_id")) != str(self.group_id) or is_self_message(evt)
+                or not self._config().get("enabled", False)):
             return
-        day = datetime.fromtimestamp(int(evt.get("time") or 0), _TZ).date()
-        if day != datetime.now(_TZ).date():
+        stamp = self._positive_id(evt.get("time"))
+        if not stamp:
+            return
+        day = datetime.fromtimestamp(stamp, _TZ).date()
+        today = datetime.now(_TZ).date()
+        if not today - timedelta(days=3) <= day <= today:
             return
         async with self._lock:
             await self._record(api, evt, day)
@@ -211,12 +220,12 @@ class EditorDutyService:
             complete = True
             for evt in sorted(messages, key=lambda row: int(row.get("time") or 0)):
                 stamp = int(evt.get("time") or 0)
-                if not stamp:
+                if not stamp or (evt.get("group_id") is not None and self._positive_id(evt["group_id"]) != self.group_id):
                     return False
                 event_day = datetime.fromtimestamp(stamp, _TZ).date()
                 if event_day < day:
                     older = True
-                elif event_day == day:
+                elif event_day == day and not is_self_message(evt):
                     complete = await self._record(api, evt, day) and complete
             if not complete:
                 return False
@@ -319,7 +328,11 @@ class EditorDutyService:
         if not cfg.get("enabled", False) or not self.group_id or not self.publisher_id:
             return
         now = now.astimezone(_TZ)
-        slots = [slot for slot, (hour, minute, _) in _SLOTS.items() if (now.hour, now.minute) == (hour, minute)]
+        slots = []
+        for slot, (hour, minute, _) in _SLOTS.items():
+            scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if scheduled <= now < scheduled + _REMINDER_WINDOW:
+                slots.append(slot)
         if not slots:
             return
         async with self._lock:
@@ -331,10 +344,10 @@ class EditorDutyService:
                     continue
                 retry_key = (day.isoformat(), slot)
                 attempts, retry_after = self._check_retries.get(retry_key, (0, 0))
-                if attempts >= 3 or now.timestamp() < retry_after:
+                if now.timestamp() < retry_after:
                     continue
                 self._check_retries = {key: value for key, value in self._check_retries.items() if key[0] == day.isoformat()}
-                self._check_retries[retry_key] = (attempts + 1, now.timestamp() + 10)
+                self._check_retries[retry_key] = (attempts + 1, now.timestamp() + min(60, 10 * (attempts + 1)))
                 history_ok = await self._history(api, day)
                 if entry.get(slot):
                     checks[slot] = "detected_in_group"
@@ -349,12 +362,12 @@ class EditorDutyService:
                     checks[slot] = "unknown"
                     self._save()
                     qzone_result = "未检测到对应栏目" if published is False else "读取未确认"
-                    self.log.warning(f"编辑值班检查未完成：群历史读取或转发解析不完整；空间{qzone_result}（尝试 {attempts + 1}/3）")
+                    self.log.warning(f"编辑值班检查未完成：群历史读取或转发解析不完整；空间{qzone_result}（尝试 {attempts + 1}）")
                     continue
                 if published is None and cfg.get("qzone_unavailable_policy") != "group_only":
                     checks[slot] = "unknown"
                     self._save()
-                    self.log.warning(f"编辑值班检查未完成：空间读取未确认，群内未检测到对应稿件（尝试 {attempts + 1}/3）")
+                    self.log.warning(f"编辑值班检查未完成：空间读取未确认，群内未检测到对应稿件（尝试 {attempts + 1}）")
                     continue
                 if published is None:
                     self.log.warning("编辑值班检查：空间暂不可读，本次按群内稿件判断")
@@ -376,9 +389,26 @@ class EditorDutyService:
                 checks[slot] = "sent" if _data(response) is not None else "uncertain"
                 self._save()
 
+    async def recover_today(self, api, now):
+        if not self.group_id or not self.publisher_id or not self._config().get("enabled", False):
+            return True
+        async with self._lock:
+            return await self._history(api, now.astimezone(_TZ).date())
+
+    def request_recovery(self):
+        self._recovery_generation += 1
+
     async def scheduler_loop(self, api):
+        recovered = None
+        recover_after = 0.0
         while True:
             try:
+                now = datetime.now(_TZ)
+                target = (now.date(), self._recovery_generation)
+                if recovered != target and now.timestamp() >= recover_after:
+                    recover_after = now.timestamp() + 60
+                    if await self.recover_today(api, now):
+                        recovered = target
                 await self.check_once(api, datetime.now(_TZ))
             except asyncio.CancelledError:
                 raise

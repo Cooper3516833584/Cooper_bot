@@ -80,7 +80,8 @@ _RECENT_REPLY_DEDUP_SECONDS = 2.0
 _RECENT_REPLY_KEYS: Dict[str, float] = {}
 _STATE_SWEEP_MIN_INTERVAL_SECONDS = 30.0
 _STATE_TTL_LAST_FIND_SECONDS = 30.0 * 60.0
-_STATE_TTL_PENDING_HANDIN_SECONDS = 6.0 * 60.0 * 60.0
+_STATE_TTL_PENDING_HANDIN_SECONDS = 72.0 * 60.0 * 60.0
+_STATE_TTL_HANDIN_MANAGEMENT_SECONDS = 6.0 * 60.0 * 60.0
 _STATE_TTL_PENDING_COUNT_SECONDS = 6.0 * 60.0 * 60.0
 _STATE_TTL_GROUP_NOTICE_SECONDS = 5.0 * 60.0
 _STATE_TTL_SIGNIN_SECONDS = 30.0 * 60.0 * 60.0
@@ -663,6 +664,7 @@ def _sweep_bot_state_ttl(state: BotState, *, now: Optional[float] = None, force:
             state.last_find_ts.pop(k, None)
 
     stale_pending_before = now_ts - _STATE_TTL_PENDING_HANDIN_SECONDS
+    stale_management_before = now_ts - _STATE_TTL_HANDIN_MANAGEMENT_SECONDS
     pending_uids = set(state.pending_handin_files.keys())
     pending_uids.update(state.pending_handin_wait_done.keys())
     pending_uids.update(state.pending_handin_zip_name.keys())
@@ -670,6 +672,9 @@ def _sweep_bot_state_ttl(state: BotState, *, now: Optional[float] = None, force:
     pending_uids.update(state.pending_handin_choose.keys())
     pending_uids.update(state.pending_handin_overwrite.keys())
     for uid in list(pending_uids):
+        choice = state.pending_handin_choose.get(uid)
+        if choice and choice.get("mode") != "submit" and 0 < _entry_ts(choice) < stale_management_before:
+            state.pending_handin_choose.pop(uid, None)
         latest = _files_entry_latest_ts(state.pending_handin_files.get(uid))
         for m in (
             state.pending_handin_wait_done,
@@ -871,6 +876,11 @@ async def reply(
     logsvc: LogService,
     force_private_user_id: Optional[int] = None,
 ):
+    save_handin = getattr(ctx, "_save_pending_handin", None)
+    if save_handin is not None:
+        await save_handin()
+    if getattr(ctx, "_qq_recovered_query", False):
+        text = "离线指令补办\n" + text
     send_user_id = int(force_private_user_id) if force_private_user_id is not None else ctx.user_id
     send_scene = "private" if force_private_user_id is not None else ctx.scene
     send_group_id = None if force_private_user_id is not None else ctx.group_id
@@ -908,7 +918,15 @@ async def reply(
 
     if _onebot_resp_ok(resp):
         data = resp.get("data") if isinstance(resp, dict) else None
-        setattr(ctx, "_last_reply_message_id", context_message_id(data.get("message_id")) if isinstance(data, dict) else "")
+        mid = context_message_id(data.get("message_id")) if isinstance(data, dict) else ""
+        setattr(ctx, "_last_reply_message_id", mid)
+        source_bot = getattr(ctx, "_qq_source_bot", None)
+        history_service = getattr(context_service, "message_history", None)
+        if mid and source_bot and send_scene == "group" and send_group_id and history_service is not None:
+            try:
+                await history_service.record_owner(source_bot, "group", send_group_id, mid, ctx.user_id)
+            except Exception as exc:
+                logsvc.log.warning(f"群回复归属落盘失败: {type(exc).__name__}")
         logsvc.log_out(ctx, text)
         _remember_bot_reply_message(ctx, text, logsvc, send_scene, send_group_id, send_user_id, owner_token=owner_token)
         return True
@@ -2682,6 +2700,14 @@ async def _run_group_notice_digest(
                 continue
 
             _remember_notice_digest_context(ctx, source, out, logsvc, aisvc, event=evt)
+            recovery = getattr(ctx, "_qq_recovery_store", None)
+            bot_id = evt.get("self_id")
+            if kind == "file" and recovery is not None and fid and bot_id:
+                stamp = int(evt.get("time") or time.time())
+                signature = f"{name_norm}:{fsize}:{ctx.user_id}:{stamp}" if name_norm and fsize else ""
+                if not await recovery.claim(bot_id, f"group:{ctx.group_id}", "file_digest", fid,
+                                            stamp, replay=bool(evt.get("_qq_replayed")), alias=signature):
+                    continue
             await reply(api, ctx, out, logsvc)
             logsvc.log.info(f"群通知解析：已发送回复 kind={kind} target={debug_target[:160]}")
             return
@@ -2717,6 +2743,7 @@ def _schedule_group_notice_digest(
             logsvc.log.warning(f"group notice digest task exception: {e}")
 
     task.add_done_callback(_done)
+    return task
 
 
 def _parse_indices(arg: str) -> List[int]:
@@ -3165,6 +3192,9 @@ async def _handle_private_file(api, ctx, evt: dict, logsvc: LogService, state: B
     url = (f0.get("url") or "").strip()
     file_id = (f0.get("file_id") or "").strip()
     fsize = (f0.get("size") or "").strip()
+    replayed = bool(evt.get("_qq_replayed"))
+    if replayed:
+        url = ""
     # 记录 IN（触发回复才会最终落盘）
     logsvc.log_in(ctx, f"[file] {fname}")
     if ctx.level < 1:
@@ -3177,7 +3207,8 @@ async def _handle_private_file(api, ctx, evt: dict, logsvc: LogService, state: B
     except Exception:
         expected_size = None
     # 大文件提示（接收提交）
-    await _warn_large_if_needed(api, ctx, logsvc, fname, expected_size, mode="recv")
+    if not replayed:
+        await _warn_large_if_needed(api, ctx, logsvc, fname, expected_size, mode="recv")
     # === 先准备下载来源：优先用事件 url；没有就先 get_file 拿 url/本地路径 ===
     src = url
     # 大文件：get_file 更久 + 下载更久
@@ -3203,6 +3234,7 @@ async def _handle_private_file(api, ctx, evt: dict, logsvc: LogService, state: B
         src = await _resolve_src_by_get_file(file_id)
     if not src:
         await reply(api, ctx,
+                    "离线期间收到的文件已无法获取，请重新发送。" if replayed else
                     "获取下载链接失败：事件未提供 url，且 get_file 未返回 url/本地路径（大文件可能需要更久，可稍后重试）。",
                     logsvc)
         return True
@@ -3214,6 +3246,7 @@ async def _handle_private_file(api, ctx, evt: dict, logsvc: LogService, state: B
         src,
         expected_size,
         dl_timeout,
+        **({"require_complete": True} if replayed else {}),
     )
     # 如果下载失败且还没用过 get_file 的结果，再补一次（用于：事件 url 是短链/过期）
     if (not ok) and file_id and src == url:
@@ -3229,7 +3262,7 @@ async def _handle_private_file(api, ctx, evt: dict, logsvc: LogService, state: B
             )
     if not ok or not p:
         # 这里的失败通常是 QQ 下载链接无法直连（fname 空/链接过期/网络拦截等）
-        await reply(api, ctx, msg, logsvc)
+        await reply(api, ctx, "离线期间收到的文件下载失败，请重新发送。" if replayed else msg, logsvc)
         return True
     # 入队
     q = state.pending_handin_files.get(ctx.user_id) or []
@@ -3257,6 +3290,8 @@ async def _handle_private_file(api, ctx, evt: dict, logsvc: LogService, state: B
         )
         return True
     q.append({"path": str(p), "name": fname, "sha256": file_sha, "ts": time.time()})
+    if replayed and evt.get("time"):
+        q[-1]["received_at"] = int(evt["time"])
     state.pending_handin_files[ctx.user_id] = q
     # 已进入“等待 zip 名称”阶段时，新文件继续加入队列并保持等待命名
     if state.pending_handin_zip_name.get(ctx.user_id):
@@ -3326,13 +3361,13 @@ async def _handle_private_file(api, ctx, evt: dict, logsvc: LogService, state: B
             await reply(api, ctx, "\n".join(lines), logsvc)
             return True
         lines = [msg, f"已识别到姓名：{roster_name}。", _handin_tasks_list_text(tasks)]
-        await reply(api, ctx, "\n".join(lines), logsvc)
         _set_pending_handin_submit_choice(api, ctx, logsvc, state, [t.task_id for t in tasks])
+        await reply(api, ctx, "\n".join(lines), logsvc)
         return True
     # 多文件：仍按原有任务选择流程（若继续发送会自动转 done 打包）
     lines = [msg, "检测到你发送了文件提交。", _handin_tasks_list_text(tasks)]
-    await reply(api, ctx, "\n".join(lines), logsvc)
     _set_pending_handin_submit_choice(api, ctx, logsvc, state, [t.task_id for t in tasks])
+    await reply(api, ctx, "\n".join(lines), logsvc)
     return True
 async def _handle_private_overwrite_yesno(api, ctx, text: str, logsvc: LogService, state: BotState, handin: HandinService) -> bool:
     """处理提交文件同名覆盖确认（Y/N）。返回是否已处理（True=已回复）。"""
@@ -5056,6 +5091,23 @@ async def dispatch(
     calendar_service=None,
     moderation=None,
 ):
+    replay = evt.get("_qq_replayed")
+    if replay:
+        _sweep_bot_state_ttl(state)
+        if replay == "file":
+            if ctx.scene == "group":
+                task = _schedule_group_notice_digest(api, ctx, evt, "", logsvc, state, handin, aisvc)
+                if task is not None:
+                    await task
+            elif ctx.scene == "private_friend":
+                await _handle_private_file(api, ctx, evt, logsvc, state, handin)
+        elif replay == "query":
+            ctx._qq_recovered_query = True
+            await _handle_explicit_command(api, ctx, text, filesvc, logsvc, state, handin, perm, aisvc, calendar_service)
+        elif replay == "confirm" and ctx.level >= 1:
+            await reply(api, ctx, "收到一条离线指令或选择。请核对当前提示后，重新发送需要执行的指令或选择。", logsvc,
+                        force_private_user_id=ctx.user_id)
+        return
     if await handle_kick_command(
         service=moderation,
         api=api,

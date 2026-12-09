@@ -364,7 +364,7 @@ def test_session_ttl_removes_vision_metadata(controlled_time) -> None:
         msg_id="123",
         vision_slots=[{"slot_id": "123:1", "index": 1, "segment_type": "image", "status": "unresolved", "url": "https://a"}],
     )
-    controlled_time.advance(30 * 60 + 1)
+    controlled_time.advance(svc._CHAT_CONTEXT_TTL_SECONDS + 1)
     assert svc._load_active_chat_history("group:1") == []
 
 

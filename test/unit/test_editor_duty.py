@@ -334,13 +334,15 @@ async def test_unknown_check_retries_after_ten_seconds_and_recovers(service, api
     assert service._day(DAY)["checks"]["morning"] == "sent"
 
 
-async def test_unknown_check_stops_after_three_attempts(service, api):
+async def test_unknown_check_backs_off_and_retries_within_window(service, api):
     service._history = AsyncMock(return_value=False)
     service._published = AsyncMock(return_value=None)
     for second in (0, 5, 10, 15, 20, 30, 40):
         await service.check_once(api, datetime(2026, 10, 20, 9, 0, second, tzinfo=_TZ))
     assert service._history.await_count == 3
     assert service.log.warning.call_count == 3
+    await service.check_once(api, datetime(2026, 10, 20, 9, 2, tzinfo=_TZ))
+    assert service._history.await_count == 4
     api.send_group_msg.assert_not_awaited()
 
 
@@ -399,12 +401,30 @@ async def test_generic_greeting_with_image_in_forward_is_not_a_submission(servic
     assert "morning_editor" not in service._day(DAY)
 
 
-async def test_outside_exact_minutes_and_disabled_do_nothing(service, api):
-    for hour, minute in [(8, 59), (9, 1), (22, 54), (22, 56)]:
+async def test_outside_catchup_window_and_disabled_do_nothing(service, api):
+    for hour, minute in [(8, 59), (9, 30), (22, 54), (23, 25)]:
         await service.check_once(api, datetime(2026, 10, 20, hour, minute, tzinfo=_TZ))
     service.config_path.write_text('{"enabled": false}', encoding="utf-8")
     await service.check_once(api, datetime(2026, 10, 20, 9, 0, tzinfo=_TZ))
     api.call.assert_not_awaited()
+
+
+async def test_restart_restores_editor_before_evening_and_catches_up_once(service, api):
+    start = datetime(2026, 10, 20, 9, 12, tzinfo=_TZ)
+    async def call(action, params):
+        if action == "get_group_msg_history":
+            return ok({"messages": [event(uid=44, forward="offline-morning"), event(day=date(2026, 10, 19))]})
+        return ok({"messages": [{"message": "#早安华中大#\n稿件"}]})
+    api.call.side_effect = call
+    assert await service.recover_today(api, start)
+    await service.check_once(api, start)
+    api.send_group_msg.assert_not_awaited()
+    restarted = EditorDutyService(service.log, config_path=service.config_path, state_path=service.state_path)
+    restarted._published = AsyncMock(return_value=False)
+    evening = datetime(2026, 10, 20, 23, 10, tzinfo=_TZ)
+    await restarted.check_once(api, evening)
+    await restarted.check_once(api, evening)
+    api.send_group_msg.assert_awaited_once_with(GROUP_ID, "未检测到晚安，请[CQ:at,qq=44]注意值班")
 
 
 async def test_uncertain_send_is_not_retried(service, api):

@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 import websockets
+from copy import deepcopy
 from typing import Dict, Set
 
 from cooper_bot.core.logger import Logger
@@ -17,14 +18,17 @@ from cooper_bot.core.config import (
     PERM_DB_PATH,
     AUTO_APPROVE_FRIEND_REQUEST,
     AUTO_APPROVE_FRIEND_REMARK,
+    QQ_RECOVERY_GROUP_IDS,
+    QQ_RECOVERY_PRIVATE_IDS,
 )
 from cooper_bot.core.router import build_ctx, get_text
 from cooper_bot.core.onebot import OneBotAPI
 from cooper_bot.modules.files.filesvc import FileService
 from cooper_bot.modules.logging.logsvc import LogService
-from cooper_bot.commands.commands import dispatch, BotState, conv_key, notify_admin_error
+from cooper_bot.commands.commands import dispatch, BotState, conv_key, notify_admin_error, _STATE_TTL_PENDING_HANDIN_SECONDS
 from cooper_bot.modules.permissions.permsvc import PermService
 from cooper_bot.modules.handin.handinsvc import HandinService
+from cooper_bot.modules.handin.pending import PendingHandin
 from cooper_bot.modules.ai.aisvc import AIService
 from cooper_bot.modules.ai.search_bridge import start_kimi_search_bridge
 from cooper_bot.modules.calendar.daily_calendar import DailyCalendarService
@@ -33,6 +37,9 @@ from cooper_bot.modules.calendar.group_speech import GroupSpeechService
 from cooper_bot.modules.calendar.submission import GROUP_ID as SUBMISSION_GROUP_ID, SubmissionService
 from cooper_bot.modules.calendar.topic_reminder import TopicReminderService
 from cooper_bot.modules.history.historysvc import MessageHistoryService
+from cooper_bot.modules.history.event_recovery import delivery_key, mark_replay
+from cooper_bot.modules.history.offline_sync import configured_ids, recover_scopes
+from cooper_bot.modules.history.recovery_store import RecoveryStore
 from cooper_bot.modules.email_notify.mail_notify import EmailNotifyService
 from cooper_bot.modules.vision.vision_skill import VisionSkill
 from cooper_bot.modules.moderation.service import ModerationService
@@ -191,7 +198,8 @@ async def run_forever():
         log.warning(f"反广告审核服务初始化失败，将保持关闭: {e}")
     calendar_service = DailyCalendarService(log, aisvc)
     email_notify_service = EmailNotifyService(log, aisvc)
-    history_service = MessageHistoryService(state_path=STATE_DIR / "context_history_state.json")
+    history_service = MessageHistoryService(state_path=STATE_DIR / "context_history_state.json",
+                                            store=RecoveryStore(STATE_DIR / "qq_recovery.sqlite3"))
     aisvc.message_history = history_service
     speech_service = GroupSpeechService(log, history_service=history_service)
     topic_reminder_service = TopicReminderService(log)
@@ -210,6 +218,7 @@ async def run_forever():
             log.info("投稿线索按排班私聊当值编辑")
 
     search_bridge = None
+    context_cleanup = asyncio.create_task(history_service.store.cleanup_loop(log))
     try:
         # Kimi CLI 的 WebSearch 需要一个搜索服务端点；失败只记日志，不影响其他功能。
         search_bridge = start_kimi_search_bridge(log)
@@ -229,6 +238,8 @@ async def run_forever():
             submission_service=submission_service,
         )
     finally:
+        context_cleanup.cancel()
+        await asyncio.gather(context_cleanup, return_exceptions=True)
         await _cleanup_runtime(log, search_bridge, aisvc)
 
 
@@ -304,6 +315,12 @@ async def _run_bot_loop(
     except Exception as e:
         log.warning(f"启动后后台同步任务调度失败: {e}")
 
+    history_service = getattr(aisvc, "message_history", None)
+    recovery_store = getattr(history_service, "store", None)
+    pending_handin = PendingHandin(state, handin, recovery_store, _STATE_TTL_PENDING_HANDIN_SECONDS) if recovery_store is not None else None
+    recovery_groups = configured_ids(QQ_RECOVERY_GROUP_IDS)
+    recovery_peers = configured_ids(QQ_RECOVERY_PRIVATE_IDS)
+    bot_id = None
     while True:
         try:
             async with websockets.connect(
@@ -315,8 +332,22 @@ async def _run_bot_loop(
                 max_size=2 ** 22,
             ) as ws:
                 # action 走 HTTP，WS 仅收事件（可显著减少超时/卡顿/误报失败）
-                api = OneBotAPI(ws, log, http_base=HTTP_BASE, http_token=HTTP_TOKEN, on_send_confirmed=getattr(aisvc, "observe_send_ack", None))
-                history_service = getattr(aisvc, "message_history", None)
+                connected_at = int(time.time())
+                qq_online = None
+
+                async def _on_send_confirmed(*, scene, target_id, message, message_id):
+                    observer = getattr(aisvc, "observe_send_ack", None)
+                    if callable(observer):
+                        observer(scene=scene, target_id=target_id, message=message, message_id=message_id)
+                    if recovery_store is not None and bot_id:
+                        event = {"post_type": "message_sent", "message_type": scene, "self_id": bot_id,
+                                 "user_id": bot_id, "time": int(time.time()), "message_id": message_id,
+                                 "message": message, "group_id" if scene == "group" else "target_id": target_id}
+                        await history_service.observe_context(event, confirmed_send=True)
+
+                api = OneBotAPI(ws, log, http_base=HTTP_BASE, http_token=HTTP_TOKEN,
+                                on_send_confirmed=_on_send_confirmed if recovery_store is not None else
+                                getattr(aisvc, "observe_send_ack", None))
                 if history_service is not None:
                     history_service.on_connect()
                 if submission_service is not None:
@@ -328,6 +359,7 @@ async def _run_bot_loop(
                 last_conv_lock_sweep = 0.0
                 inflight: Set[asyncio.Task] = set()
                 pending_friend_requests: set[int] = set()
+                recovery_task = None
 
                 def _sweep_conv_locks(now_ts: float) -> None:
                     nonlocal last_conv_lock_sweep
@@ -361,8 +393,26 @@ async def _run_bot_loop(
                         log.warning(f"群发言统计记录失败: {type(exc).__name__}")
 
                 async def _handle_one_event(ctx, data: dict, text: str):
-                    kick_command = parse_kick_command(data, text, ctx)
+                    actor_bot = positive_id(data.get("self_id"))
+                    ctx._qq_source_bot = actor_bot
+                    delivery = delivery_key(data) if recovery_store is not None and actor_bot else None
+                    replay = data.get("_qq_replayed")
+
+                    async def claim_delivery():
+                        if not delivery:
+                            return not replay
+                        stamp = min(positive_id(data.get("time")) or int(time.time()), int(time.time()))
+                        try:
+                            return await recovery_store.claim(actor_bot, *delivery, stamp, replay=bool(replay),
+                                                              status="pending" if replay == "confirm" else "started")
+                        except Exception as exc:
+                            log.warning(f"QQ 消息处理记录写入失败: {type(exc).__name__}")
+                            return False
+
+                    kick_command = parse_kick_command(data, text, ctx) if not replay else None
                     if kick_command is not None:
+                        if not await claim_delivery():
+                            return
                         control_token = None
                         actor_level = personal_level(getattr(ctx, "user_id", 0), perm)
                         if (
@@ -402,17 +452,15 @@ async def _run_bot_loop(
                             )
                         except Exception as e:
                             log.exception(f"/kick 命令处理异常: {e}")
+                        else:
+                            if delivery:
+                                await recovery_store.complete(actor_bot, *delivery)
                         return
-
-                    if moderation_service is not None:
-                        try:
-                            await moderation_service.observe_event(ctx, data)
-                        except Exception as e:
-                            log.warning(f"反广告消息记录失败: {type(e).__name__}")
 
                     now_ts = time.time()
                     _sweep_conv_locks(now_ts)
-                    key = conv_key(ctx)
+                    private_handin = pending_handin is not None and ctx.scene in ("private_friend", "private_group")
+                    key = f"p:{ctx.user_id}" if private_handin else conv_key(ctx)
                     lock = conv_locks.get(key)
                     if lock is None:
                         lock = asyncio.Lock()
@@ -422,7 +470,28 @@ async def _run_bot_loop(
                     async with dispatch_sem:
                         async with lock:
                             conv_lock_last_used[key] = time.time()
+                            save_handin = None
                             try:
+                                if not await claim_delivery():
+                                    return
+                                if moderation_service is not None and not replay:
+                                    try:
+                                        await moderation_service.observe_event(ctx, data)
+                                    except Exception as e:
+                                        log.warning(f"反广告消息记录失败: {type(e).__name__}")
+                                event_bot = positive_id(data.get("self_id"))
+                                if private_handin and event_bot:
+                                    await pending_handin.restore(event_bot, ctx.user_id)
+                                    before = deepcopy(pending_handin.capture(ctx.user_id))
+
+                                    async def save_handin():
+                                        nonlocal before
+                                        current = deepcopy(pending_handin.capture(ctx.user_id))
+                                        if current != before:
+                                            await pending_handin.save(event_bot, ctx.user_id, current)
+                                            before = current
+
+                                    ctx._save_pending_handin = save_handin
                                 await dispatch(
                                     api=api,
                                     ctx=ctx,
@@ -438,11 +507,50 @@ async def _run_bot_loop(
                                     calendar_service=calendar_service,
                                     moderation=moderation_service,
                                 )
+                                if save_handin is not None:
+                                    await save_handin()
+                                if delivery:
+                                    await recovery_store.complete(actor_bot, *delivery)
                             except Exception as e:
                                 log.exception(f"dispatch 异常: {e}")
                                 await notify_admin_error(api, ctx, "dispatch", e, logsvc)
                             finally:
+                                if save_handin is not None:
+                                    try:
+                                        await save_handin()
+                                    except Exception as exc:
+                                        log.warning(f"交件进度落盘失败: {type(exc).__name__}")
                                 conv_lock_last_used[key] = time.time()
+
+                async def _route_recovered(data, upper):
+                    if bot_id and positive_id(data.get("self_id")) != bot_id:
+                        return
+                    text = get_text(data)
+                    if not mark_replay(data, upper, text):
+                        return
+                    await history_service.observe_context(data)
+                    ctx = build_ctx(data, perm=perm)
+                    if ctx:
+                        ctx._ai_chat_context_aisvc = aisvc
+                        ctx._qq_recovery_store = recovery_store
+                        await _handle_one_event(ctx, data, text)
+
+                async def _recover_offline():
+                    # Let the WS replay arrive first. Both sources still share the same claim.
+                    await asyncio.sleep(2)
+                    for _ in range(3):
+                        try:
+                            if await recover_scopes(api, history_service, recovery_groups, recovery_peers, _route_recovered, log):
+                                return
+                        except Exception as exc:
+                            log.warning(f"QQ 离线补查未完成: {type(exc).__name__}")
+                        await asyncio.sleep(30)
+
+                def _schedule_recovery():
+                    nonlocal recovery_task
+                    if recovery_store is not None and (recovery_groups or recovery_peers):
+                        if recovery_task is None or recovery_task.done():
+                            recovery_task = asyncio.create_task(_recover_offline())
 
                 log.info("已连接至服务器")
                 if moderation_service is not None:
@@ -466,6 +574,7 @@ async def _run_bot_loop(
                     asyncio.create_task(topic_reminder_service.scheduler_loop(api))
                     if topic_reminder_service is not None else None
                 )
+                _schedule_recovery()
 
                 try:
                     async for message in ws:
@@ -486,22 +595,51 @@ async def _run_bot_loop(
 
                             if history_service is not None:
                                 history_service.observe_status(data)
+                            if data.get("post_type") == "meta_event" and data.get("meta_event_type") == "heartbeat":
+                                status = data.get("status")
+                                online = status.get("online") if isinstance(status, dict) else None
+                                if type(online) is bool:
+                                    if qq_online is False and online:
+                                        connected_at = int(time.time())
+                                        _schedule_recovery()
+                                        if editor_duty_service is not None:
+                                            editor_duty_service.request_recovery()
+                                    qq_online = online
 
                             if "echo" in data:
                                 api.feed_response(data)
                                 if "post_type" not in data:
                                     continue
+                            event_bot = positive_id(data.get("self_id"))
+                            if event_bot and bot_id and event_bot != bot_id:
+                                log.warning("忽略当前连接中机器人账号不匹配的 QQ 事件")
+                                continue
+                            bot_id = event_bot or bot_id
+                            context_visible = True
+                            if recovery_store is not None:
+                                try:
+                                    context_visible = await history_service.observe_context(data)
+                                except Exception as exc:
+                                    log.warning(f"QQ 上下文落盘失败: {type(exc).__name__}")
                             if speech_service is not None and str(data.get("group_id")) == str(speech_service.group_id):
                                 speech_observation = asyncio.create_task(_observe_speech(data))
                                 inflight.add(speech_observation)
                                 speech_observation.add_done_callback(lambda t: inflight.discard(t))
-                            if submission_service is not None:
-                                submission_service.observe_event(api, data)
-                            if _observe_chat_stream(aisvc, vision_skill, data):
+                            if editor_duty_service is not None and str(data.get("group_id")) == str(editor_duty_service.group_id):
+                                duty_observation = asyncio.create_task(_observe_editor_duty(data))
+                                inflight.add(duty_observation)
+                                duty_observation.add_done_callback(lambda t: inflight.discard(t))
+                            if (_observe_chat_stream(aisvc, vision_skill, data) if context_visible else is_self_message(data)):
                                 continue
 
+                            text = get_text(data)
+                            if recovery_store is not None and not mark_replay(data, connected_at, text):
+                                continue
+                            if submission_service is not None and not data.get("_qq_replayed"):
+                                submission_service.observe_event(api, data)
                             ctx = build_ctx(data, perm=perm)
-                            text = get_text(data) if ctx else ""
+                            if not ctx:
+                                text = ""
                             friend_task = _schedule_friend_completion(api, ctx, data, text, pending_friend_requests)
                             if friend_task is not None:
                                 inflight.add(friend_task)
@@ -510,11 +648,8 @@ async def _run_bot_loop(
                                 continue
                             setattr(ctx, "_ai_chat_context_aisvc", aisvc)
                             setattr(ctx, "_chat_ingest_seq", data.get("_chat_ingest_seq"))
+                            ctx._qq_recovery_store = recovery_store
 
-                            if editor_duty_service is not None and str(data.get("group_id")) == str(editor_duty_service.group_id):
-                                duty_observation = asyncio.create_task(_observe_editor_duty(data))
-                                inflight.add(duty_observation)
-                                duty_observation.add_done_callback(lambda t: inflight.discard(t))
                             task = asyncio.create_task(_handle_one_event(ctx, data, text))
                             inflight.add(task)
                             task.add_done_callback(lambda t: inflight.discard(t))
@@ -532,6 +667,9 @@ async def _run_bot_loop(
                             )
                             continue
                 finally:
+                    if recovery_task is not None:
+                        recovery_task.cancel()
+                        await asyncio.gather(recovery_task, return_exceptions=True)
                     if submission_service is not None:
                         await submission_service.close()
                     if topic_reminder_task is not None:

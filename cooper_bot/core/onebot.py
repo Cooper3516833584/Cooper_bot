@@ -176,7 +176,7 @@ class OneBotAPI:
         return await self._call_ws(action, params, timeout=min(timeout, 8.0))
 
     # ========= 业务封装 =========
-    def _notify_send_confirmed(self, scene, target_id, message, response):
+    async def _notify_send_confirmed(self, scene, target_id, message, response):
         if not isinstance(response, dict) or response.get("status") != "ok" or type(response.get("retcode")) is not int or response["retcode"] != 0:
             return
         data = response.get("data")
@@ -184,7 +184,9 @@ class OneBotAPI:
         if not mid or not callable(self._on_send_confirmed):
             return
         try:
-            self._on_send_confirmed(scene=scene, target_id=target_id, message=message, message_id=mid)
+            result = self._on_send_confirmed(scene=scene, target_id=target_id, message=message, message_id=mid)
+            if asyncio.iscoroutine(result):
+                await result
         except Exception as exc:
             self._warn_throttle("context_ack", f"OneBot context callback failed: {type(exc).__name__}")
 
@@ -194,7 +196,7 @@ class OneBotAPI:
             {"group_id": int(group_id), "message": text},
             timeout=6.0,
         )
-        self._notify_send_confirmed("group", int(group_id), text, response)
+        await self._notify_send_confirmed("group", int(group_id), text, response)
         return response
 
     async def send_private_msg(self, user_id: int, text: str):
@@ -203,7 +205,7 @@ class OneBotAPI:
             {"user_id": int(user_id), "message": text},
             timeout=6.0,
         )
-        self._notify_send_confirmed("private", int(user_id), text, response)
+        await self._notify_send_confirmed("private", int(user_id), text, response)
         return response
 
     async def get_group_member_info(self, group_id: int, user_id: int, no_cache: bool = True):
@@ -234,7 +236,7 @@ class OneBotAPI:
             {"user_id": int(user_id), "messages": list(messages)},
             timeout=20.0,
         )
-        self._notify_send_confirmed("private", int(user_id), [{"type": "forward", "data": {}}], response)
+        await self._notify_send_confirmed("private", int(user_id), [{"type": "forward", "data": {}}], response)
         return response
 
     async def set_friend_add_request(self, flag: str, approve: bool = True, remark: str = ""):

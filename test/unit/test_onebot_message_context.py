@@ -87,7 +87,7 @@ def test_replays_and_same_body_different_ids_are_distinct_and_scoped():
     assert service.find_chat_message_by_msg_id("private:10002", "same")["content"] == "10002"
 
 
-def test_context_cap_and_session_idle_ttl(monkeypatch):
+def test_context_cap_and_rolling_ttl(monkeypatch):
     import cooper_bot.modules.ai.aisvc as module
     clock = [1000.0]
     monkeypatch.setattr(module.time, "time", lambda: clock[0])
@@ -98,9 +98,11 @@ def test_context_cap_and_session_idle_ttl(monkeypatch):
     assert len(history) == 300 and history[0]["_msg_id"] == "m1"
     clock[0] += 1700
     service.observe_onebot_event(event(mid="active"))
-    clock[0] += 1700
+    clock[0] = 1000 + service._CHAT_CONTEXT_TTL_SECONDS
     assert len(service._load_active_chat_history("group:20001")) == 300
-    clock[0] += 101
+    clock[0] += 1
+    assert [row["_msg_id"] for row in service._load_active_chat_history("group:20001")] == ["active"]
+    clock[0] += 1700
     assert service._load_active_chat_history("group:20001") == []
 
 
