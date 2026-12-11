@@ -447,7 +447,8 @@ def _recognize_ocr_candidates(panels: list[_DisplayCandidate]) -> list[_ParsedCa
             scale = min(4.0, 160.0 / variant.shape[0])
             resized = cv2.resize(variant, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
             try:
-                result, _ = engine(resized)
+                with _RAPID_OCR_LOCK:
+                    result, _ = engine(resized)
             except Exception:
                 continue
             parsed_rows: list[tuple[str, float]] = []
@@ -485,24 +486,31 @@ def _recognize_visual_time(img: np.ndarray) -> SigninOcrResult:
 
 _RAPID_OCR = None
 _RAPID_OCR_FAILED = False
+_RAPID_OCR_LOCK = threading.Lock()
 
 
 def _get_rapid_ocr():
     global _RAPID_OCR, _RAPID_OCR_FAILED
-    if _RAPID_OCR_FAILED:
-        return None
-    if _RAPID_OCR is None:
-        try:
-            from rapidocr_onnxruntime import RapidOCR
-        except Exception:
-            _RAPID_OCR_FAILED = True
+    with _RAPID_OCR_LOCK:
+        if _RAPID_OCR_FAILED:
             return None
-        try:
-            _RAPID_OCR = RapidOCR()
-        except Exception:
-            _RAPID_OCR_FAILED = True
-            return None
-    return _RAPID_OCR
+        if _RAPID_OCR is None:
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+                _RAPID_OCR = RapidOCR()
+            except Exception:
+                _RAPID_OCR_FAILED = True
+                return None
+        return _RAPID_OCR
+
+
+def recognize_image_text(image_bytes: bytes) -> str:
+    engine = _get_rapid_ocr()
+    if engine is None:
+        return ""
+    with _RAPID_OCR_LOCK:
+        rows, _ = engine(image_bytes)
+    return "\n".join(text.strip() for _, text, _ in rows or () if text.strip())
 
 
 def _parse_ocr_time_text(text: str) -> Optional[str]:

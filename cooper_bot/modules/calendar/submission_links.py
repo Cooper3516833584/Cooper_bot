@@ -5,6 +5,8 @@ import ipaddress
 import json
 import re
 import socket
+from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import urljoin
 
 import aiohttp
@@ -17,6 +19,17 @@ MAX_LINKS = 3
 _URL = re.compile(r'https?://[^\s<>"\[\]，。！？；（）【】]+', re.I)
 _MAX_PAGE_BYTES = 192 * 1024
 _FAKE_IP_POOL = ipaddress.ip_network("198.18.0.0/15")
+_WECHAT_HOST = "mp.weixin.qq.com"
+_WECHAT_SHORT_PATH = re.compile(r"/s/([A-Za-z0-9_-]+)/?")
+_WECHAT_LONG_FIELDS = {"__biz": r"[A-Za-z0-9+/=_-]+", "mid": r"[0-9]+",
+                       "idx": r"[0-9]+", "sn": r"[0-9a-fA-F]{32}"}
+_WECHAT_VERIFICATION = ("环境异常", "当前环境异常", "访问环境异常", "完成验证后即可继续访问", "请在微信客户端打开")
+
+
+@dataclass(frozen=True)
+class LinkPreview:
+    status: Literal["body", "metadata", "verification", "unavailable"] = "unavailable"
+    text: str = ""
 
 
 def _public_ip(value):
@@ -78,9 +91,34 @@ def _cards(segments):
         yield raw
 
 
-def link_material(text, segments, *, summary_urls=None):
+def wechat_article_key(url):
+    parts = URL(url)
+    if parts.raw_host != _WECHAT_HOST:
+        return ""
+    if match := _WECHAT_SHORT_PATH.fullmatch(parts.path):
+        return f"https://{_WECHAT_HOST}/s/{match[1]}"
+    if parts.path not in {"/s", "/s/"}:
+        return ""
+    identity = {}
+    for field, pattern in _WECHAT_LONG_FIELDS.items():
+        values = parts.query.getall(field, ())
+        if len(values) != 1 or not re.fullmatch(pattern, values[0]):
+            return url
+        identity[field] = values[0]
+    return str(URL.build(scheme="https", host=_WECHAT_HOST, path="/s", query=identity))
+
+
+def link_key(url):
+    return wechat_article_key(url) or url
+
+
+def without_links(text):
+    return _URL.sub(" ", text)
+
+
+def link_details(text, segments):
     urls = [_web_url(match[0]) for match in _URL.finditer(text)]
-    summaries = []
+    cards = {}
     for card in _cards(segments):
         url = next((url for field in ("jumpUrl", "jump_url", "url", "qqdocurl", "link")
                     if (url := _web_url(card.get(field)))), "")
@@ -89,9 +127,26 @@ def link_material(text, segments, *, summary_urls=None):
         urls.append(url)
         summary = " ".join(value[:300] for field in ("title", "desc", "description", "content")
                            if isinstance(value := card.get(field), str) and value.strip() != url).strip()
-        if summary and (summary_urls is None or url in summary_urls):
-            summaries.append(summary)
-    return tuple(dict.fromkeys(url for url in urls if url))[:MAX_LINKS], "\n".join(dict.fromkeys(summaries))[:700]
+        if summary:
+            cards.setdefault(link_key(url), []).append(summary)
+    distinct = {}
+    for url in filter(None, urls):
+        distinct.setdefault(link_key(url), url)
+    return tuple(distinct.values())[:MAX_LINKS], {
+        key: "\n".join(dict.fromkeys(summaries))[:700] for key, summaries in cards.items()
+    }
+
+
+def card_summary(cards):
+    return "\n".join(dict.fromkeys(cards.values()))[:700]
+
+
+def link_material(text, segments, *, summary_urls=None):
+    urls, cards = link_details(text, segments)
+    if summary_urls is not None:
+        keys = {link_key(url) for url in summary_urls}
+        cards = {key: summary for key, summary in cards.items() if key in keys}
+    return urls, card_summary(cards)
 
 
 class _PublicResolver(aiohttp.abc.AbstractResolver):
@@ -146,10 +201,35 @@ def _page_text(raw, charset):
     return "\n".join(dict.fromkeys(value for value in pieces if value))[:1000]
 
 
+def _wechat_preview(raw, charset):
+    soup = BeautifulSoup(raw, "html.parser", from_encoding=charset)
+    heading = soup.find(id="activity-name")
+    title = heading.get_text(" ", strip=True) if heading else ""
+    pieces = [title]
+    for attrs in ({"property": "og:title"}, {"property": "og:description"}, {"name": "description"}):
+        tag = soup.find("meta", attrs=attrs)
+        if tag and isinstance(tag.get("content"), str):
+            pieces.append(tag["content"].strip())
+    node = soup.find(id="js_content")
+    body = node.get_text(" ", strip=True) if node else ""
+    visible = soup.get_text(" ", strip=True)[:1200]
+    if body and (title or not body.startswith(_WECHAT_VERIFICATION)):
+        if not any(pieces) and soup.title:
+            pieces.append(soup.title.get_text(" ", strip=True))
+        pieces.append(body)
+        return LinkPreview("body", "\n".join(dict.fromkeys(filter(None, pieces)))[:1000])
+    if any(marker in value for marker in _WECHAT_VERIFICATION for value in (visible, *pieces)):
+        return LinkPreview("verification")
+    if any(pieces):
+        return LinkPreview("metadata", "\n".join(dict.fromkeys(filter(None, pieces)))[:1000])
+    return LinkPreview()
+
+
 async def read_link_preview(url):
     connector = aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False)
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "text/html,application/xhtml+xml,text/plain",
                "Accept-Encoding": "identity"}
+    wechat_article = False
     try:
         async with asyncio.timeout(8), aiohttp.ClientSession(
             connector=connector, trust_env=False, headers=headers, auto_decompress=False,
@@ -159,6 +239,10 @@ async def read_link_preview(url):
                 url = _web_url(url)
                 if not url:
                     break
+                parts = URL(url)
+                wechat_article = wechat_article or bool(wechat_article_key(url))
+                if parts.raw_host == _WECHAT_HOST and parts.path.startswith("/mp/wappoc_appmsgcaptcha"):
+                    return LinkPreview("verification")
                 async with session.get(url, allow_redirects=False) as response:
                     location = response.headers.get("Location")
                     if response.status in {301, 302, 303, 307, 308} and location:
@@ -172,15 +256,13 @@ async def read_link_preview(url):
                         raw += chunk[:_MAX_PAGE_BYTES - len(raw)]
                         if len(raw) >= _MAX_PAGE_BYTES:
                             break
+                    if wechat_article:
+                        return await asyncio.to_thread(_wechat_preview, bytes(raw), response.charset)
                     if response.content_type == "text/plain":
                         preview = raw.decode(response.charset or "utf-8", errors="replace")[:1000]
                     else:
                         preview = await asyncio.to_thread(_page_text, bytes(raw), response.charset)
-                    if URL(url).raw_host == "mp.weixin.qq.com" and preview.lstrip().startswith((
-                        "环境异常", "当前环境异常", "访问环境异常", "请在微信客户端打开",
-                    )):
-                        return ""
-                    return preview
+                    return LinkPreview("body", preview) if preview else LinkPreview()
     except (TimeoutError, aiohttp.ClientError, LookupError, OSError, ValueError):
         pass
-    return ""
+    return LinkPreview()

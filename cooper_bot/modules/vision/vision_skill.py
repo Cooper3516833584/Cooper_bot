@@ -609,10 +609,7 @@ class VisionSkill:
     async def _resolve_one(self, api, slot: VisionSlot) -> VisionResolution:
         source_key = build_source_key(slot)
         try:
-            src = await self.resolve_segment_source(api, slot)
-            if not src:
-                raise _VisionDownloadError("no source")
-            data_url, norm_bytes = await self._download_and_normalize(src)
+            data_url, norm_bytes = await self._prepare_image(api, slot)
             content_hash = hashlib.sha256(norm_bytes).hexdigest()
             cache_key = self._cache_key_for_content(content_hash)
 
@@ -703,9 +700,7 @@ class VisionSkill:
             return cached, True
 
         async def _call_and_cache() -> str:
-            sem = self._get_semaphore()
-            async with sem:
-                raw = await self._call_vision_api(data_url)
+            raw = await self._call_vision_api(data_url)
             desc = self._format_vision_text(raw)
             if not desc:
                 raise RuntimeError("empty vision description")
@@ -730,6 +725,21 @@ class VisionSkill:
                         self._inflight.pop(cache_key, None)
 
     # ---------- 下载与预处理 ----------
+
+    async def _prepare_image(self, api, slot) -> tuple[str, bytes]:
+        src = await self.resolve_segment_source(api, slot)
+        if not src:
+            raise _VisionDownloadError("no source")
+        return await self._download_and_normalize(src)
+
+    async def ocr_image(self, api, slot) -> tuple[str, str]:
+        try:
+            from cooper_bot.modules.vision.signin_ocr import recognize_image_text
+        except ImportError:
+            return "", ""
+        data_url, image_bytes = await self._prepare_image(api, slot)
+        text = await asyncio.to_thread(recognize_image_text, image_bytes)
+        return text, data_url
 
     async def _download_and_normalize(self, src: str) -> tuple[str, bytes]:
         if src.startswith("http://") or src.startswith("https://"):
@@ -897,13 +907,16 @@ class VisionSkill:
     async def _call_vision_api(self, data_url: str) -> str:
         if not self._vision_system_prompt:
             raise _PermanentVisionError("vision prompt unavailable")
-        return await self.gateway.vision_describe(
-            data_url,
-            system_prompt=self._vision_system_prompt,
-            max_tokens=_VISION_MAX_OUTPUT_TOKENS,
-            timeout=self.timeout_seconds,
-            client=self._client,
-        )
+        return await self._ask_image(data_url, self._vision_system_prompt, _VISION_MAX_OUTPUT_TOKENS)
+
+    async def ask_image_json(self, data_url: str, prompt: str, *, max_tokens: int) -> Optional[dict]:
+        return _parse_vision_json(await self._ask_image(data_url, prompt, max_tokens))
+
+    async def _ask_image(self, data_url: str, prompt: str, max_tokens: int) -> str:
+        async with self._get_semaphore():
+            return await self.gateway.vision_describe(
+                data_url, system_prompt=prompt, max_tokens=max_tokens, timeout=self.timeout_seconds, client=self._client,
+            )
 
     def _format_vision_text(self, raw: str) -> str:
         obj = _parse_vision_json(raw)

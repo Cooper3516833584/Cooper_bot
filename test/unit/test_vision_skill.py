@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import time
@@ -110,6 +111,26 @@ def _image_slot(slot_id: str, *, url: str = "", file_id: str = "", segment_type:
     data: dict[str, Any] = dict(slot_id=slot_id, index=1, segment_type=segment_type, url=url, file_id=file_id)
     data.update(kw)
     return VisionSlot(**data)
+
+
+async def test_ocr_and_json_review_use_same_prepared_image(monkeypatch) -> None:
+    from cooper_bot.modules.vision import signin_ocr
+
+    ocr_inputs = []
+
+    def scan(image_bytes):
+        ocr_inputs.append(image_bytes)
+        return [(None, "图书馆通知", 0.96)], None
+
+    monkeypatch.setattr(signin_ocr, "_get_rapid_ocr", lambda: scan)
+    svc = _make_skill(content='```json\n{"suggest":true,"editorial_score":2}\n```')
+    text, data_url = await svc.ocr_image(_FakeAPI(), _image_slot("1:1", url="https://a/1.png"))
+    calls = svc._client.chat.completions.calls
+    assert text == "图书馆通知" and not calls
+    assert ocr_inputs == [base64.b64decode(data_url.split(",", 1)[1])]
+    assert await svc.ask_image_json(data_url, "群聊上下文", max_tokens=500) == {"suggest": True, "editorial_score": 2}
+    [text_part, image_part] = calls[0]["messages"][0]["content"]
+    assert text_part["text"] == "群聊上下文" and image_part["image_url"]["url"] == data_url
 
 
 # ============ 段提取 ============

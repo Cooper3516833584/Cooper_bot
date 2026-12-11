@@ -28,6 +28,7 @@ import urllib.request
 import uuid
 from typing import Dict, Optional, Tuple
 from cooper_bot.modules.ai.message_context import message_id as context_message_id
+from cooper_bot.modules.ai.message_context import positive_id
 
 
 class OneBotAPI:
@@ -199,13 +200,30 @@ class OneBotAPI:
         await self._notify_send_confirmed("group", int(group_id), text, response)
         return response
 
-    async def send_private_msg(self, user_id: int, text: str):
+    async def send_private_msg(self, user_id: int, text: str, *, group_id: int | None = None):
+        user_id = int(user_id)
+        params = {"user_id": user_id, "message": text}
+        group = positive_id(group_id)
+        if group:
+            reply = await self.call("get_friend_list", {}, timeout=6.0)
+            friends = (reply.get("data") if isinstance(reply, dict) and reply.get("status") == "ok"
+                       and reply.get("retcode") == 0 else None)
+            if isinstance(friends, list) and not any(positive_id(friend.get("user_id")) == user_id
+                                                     for friend in friends if isinstance(friend, dict)):
+                # A verified member also confirms NapCat can resolve the UID before it sees group_id.
+                reply = await self.get_group_member_info(group, user_id, no_cache=False)
+                member = (reply.get("data") if isinstance(reply, dict) and reply.get("status") == "ok"
+                          and reply.get("retcode") == 0 else None)
+                if (not isinstance(member, dict) or positive_id(member.get("group_id")) != group
+                        or positive_id(member.get("user_id")) != user_id):
+                    return None
+                params["group_id"] = group
         response = await self._call_prefer_http_no_ws_fallback(
             "send_private_msg",
-            {"user_id": int(user_id), "message": text},
+            params,
             timeout=6.0,
         )
-        await self._notify_send_confirmed("private", int(user_id), text, response)
+        await self._notify_send_confirmed("private", user_id, text, response)
         return response
 
     async def get_group_member_info(self, group_id: int, user_id: int, no_cache: bool = True):

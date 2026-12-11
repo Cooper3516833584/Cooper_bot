@@ -192,6 +192,40 @@ async def test_send_ack_is_confirmed_only_and_does_not_retry(scene, response):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("friends,member,include_group", [
+    ([{"user_id": "10001"}], None, False),
+    (None, None, False),
+    ([], {"group_id": "20001", "user_id": "10001"}, True),
+    ([], {"group_id": 20002, "user_id": 10001}, None),
+    ([], {"group_id": 20001, "user_id": 10002}, None),
+])
+async def test_private_group_context_requires_nonfriend_and_verified_group_member(friends, member, include_group):
+    response = {"status": "ok", "retcode": 0, "data": {"message_id": 501}}
+    api = OneBotAPI(None, Mock(), http_base="http://localhost")
+    api.call = AsyncMock(return_value={"status": "ok", "retcode": 0, "data": friends})
+    api.get_group_member_info = AsyncMock(return_value={"status": "ok", "retcode": 0, "data": member})
+    api._call_http = AsyncMock(return_value=response)
+    api._call_ws = AsyncMock()
+    result = await api.send_private_msg(10001, "提醒", group_id=20001)
+
+    api.call.assert_awaited_once_with("get_friend_list", {}, timeout=6.0)
+    if friends == []:
+        api.get_group_member_info.assert_awaited_once_with(20001, 10001, no_cache=False)
+    else:
+        api.get_group_member_info.assert_not_awaited()
+    if include_group is None:
+        assert result is None
+        api._call_http.assert_not_awaited()
+    else:
+        params = {"user_id": 10001, "message": "提醒"}
+        if include_group:
+            params["group_id"] = 20001
+        assert result is response
+        api._call_http.assert_awaited_once_with("send_private_msg", params, timeout=6.0)
+    api._call_ws.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_ack_callback_failure_preserves_response_and_unknown_http_can_be_observed_later():
     response = {"status": "ok", "retcode": 0, "data": {"message_id": 501}}
     api = OneBotAPI(None, Mock(), http_base="http://localhost", on_send_confirmed=Mock(side_effect=RuntimeError("private")))

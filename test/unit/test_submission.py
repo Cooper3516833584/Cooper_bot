@@ -9,7 +9,9 @@ import pytest
 
 from cooper_bot.modules.calendar import submission
 from cooper_bot.modules.calendar.submission import GROUP_ID, SubmissionService
-from cooper_bot.modules.calendar.submission_links import _PublicResolver, _web_url, link_material
+from cooper_bot.modules.calendar.submission_links import (
+    LinkPreview, _PublicResolver, _web_url, _wechat_preview, link_material, wechat_article_key,
+)
 from cooper_bot.modules.history.historysvc import HistoryResult
 
 
@@ -32,6 +34,7 @@ def runner():
         "suggest": True, "editorial_score": 2, "title": "校园新消息", "summary": "部分教学楼延长晚间开放时间。", "source": 1,
     })))
     vision = SimpleNamespace(ready=True, create_slots_from_event=Mock(return_value=["image"]),
+                             ocr_image=AsyncMock(return_value=("", "")), ask_image_json=AsyncMock(),
                              resolve_slots=AsyncMock(return_value=[SimpleNamespace(
                                  status="ready", description="截图说明教室开放时间延长",
                              )]))
@@ -94,10 +97,36 @@ async def test_news_keyword_waits_for_group_context_and_keeps_original_media(run
     assert api.send_private_msg.await_args.args[0] == 99
 
 
+@pytest.mark.parametrize("text,review", [
+    ("【图书馆安排】本周延长开放时间", True),
+    ("［讲座预告］明晚七点在东九举行", True),
+    ("[场地调整]活动改在西操场", True),
+    ("〔报名提醒〕周五截止", True),
+    ("〖校车安排〗周日调整班次", True),
+    ("聊天中提到【讲座预告】", False),
+    ("［ ］没有标题", False),
+    ("【讲座预告］括号不匹配", False),
+])
+async def test_bracket_heading_triggers_review_without_bypassing_score(runner, text, review):
+    svc, api = runner
+    svc.delay = 0.02
+    svc.gateway.chat.return_value = json.dumps({"suggest": False, "editorial_score": 1})
+    svc.observe_event(api, event(1, int(time.time()), text))
+    await asyncio.sleep(0)
+    svc.gateway.chat.assert_not_called()
+    await finish(svc)
+    assert svc.gateway.chat.call_count == int(review)
+    if review:
+        payload = json.loads(svc.gateway.chat.call_args.args[0][1]["content"])
+        assert payload["触发"] == "资讯关键词"
+        assert payload["群消息"][0]["正文"] == text
+    api.send_private_msg.assert_not_awaited()
+
+
 async def test_news_link_uses_one_delayed_review_and_respects_threshold(runner, monkeypatch):
     svc, api = runner
     svc.delay = 0.02
-    preview = AsyncMock(return_value="演练通知")
+    preview = AsyncMock(return_value=LinkPreview("body", "演练通知"))
     monkeypatch.setattr(submission, "read_link_preview", preview)
     result = json.loads(svc.gateway.chat.return_value)
     result.update(suggest=False, editorial_score=1)
@@ -114,7 +143,7 @@ async def test_news_link_uses_one_delayed_review_and_respects_threshold(runner, 
 async def test_link_waits_for_followups_and_preserves_card_preview_and_dedup(runner, monkeypatch):
     svc, api = runner
     svc.delay = 0.02
-    fetch = AsyncMock(return_value="本科生院网页正文")
+    fetch = AsyncMock(return_value=LinkPreview("body", "本科生院网页正文"))
     monkeypatch.setattr(submission, "read_link_preview", fetch)
     stamp = int(time.time()) - 40
     url = "https://ugs.hust.edu.cn/notice.html"
@@ -148,26 +177,102 @@ async def test_link_waits_for_followups_and_preserves_card_preview_and_dedup(run
 ])
 async def test_link_with_no_page_looks_for_matching_qq_summary(runner, monkeypatch, source, has_summary):
     svc, api = runner
-    monkeypatch.setattr(submission, "read_link_preview", AsyncMock(return_value=""))
+    monkeypatch.setattr(submission, "read_link_preview", AsyncMock(return_value=LinkPreview("verification")))
     stamp = int(time.time())
-    url = "https://mp.weixin.qq.com/s/article"
-    card = {"type": "share", "data": {"url": url if source != "other_url" else url + "2",
+    url = "https://mp.weixin.qq.com/s/article?scene=1"
+    article = "other" if source == "other_url" else "article"
+    card = {"type": "share", "data": {"url": f"https://mp.weixin.qq.com/s/{article}?scene=2",
                                      "title": "校园活动", "content": "周五晚开放参加"}}
     api.call = AsyncMock(return_value={"status": "ok", "retcode": 0, "data": event(
         1, stamp, group=20 if source == "other_group" else GROUP_ID, segments=(card,),
     )})
     if source == "nearby":
-        svc._rows["2"] = submission._Message.from_event(event(2, stamp + 2, user=12, segments=(card,)))
+        svc._rows["2"] = submission._Message.from_event(event(2, stamp - 2, user=12, segments=(card,)))
     svc.observe_event(api, event(1, stamp, url))
     await finish(svc)
-    payload = json.loads(svc.gateway.chat.call_args.args[0][1]["content"])
-    row = payload["群消息"][0]
-    assert row.get("卡片") == ("校园活动 周五晚开放参加" if has_summary else None)
-    assert not row.get("网页")
+    assert svc.gateway.chat.call_count == int(has_summary)
+    if has_summary:
+        payload = json.loads(svc.gateway.chat.call_args.args[0][1]["content"])
+        row = payload["群消息"][0]
+        assert row["卡片"] == "校园活动 周五晚开放参加"
+        assert not row.get("网页")
     if source == "nearby":
         api.call.assert_not_awaited()
     else:
         api.call.assert_awaited_once_with("get_msg", {"message_id": 1}, timeout=3.0)
+
+
+async def test_wechat_bare_link_waits_for_material_then_reviews_only_once(runner, monkeypatch):
+    svc, api = runner
+    svc.delay = 0.02
+    svc.gateway.chat.return_value = json.dumps({"suggest": False, "editorial_score": 1})
+    fetch = AsyncMock(return_value=LinkPreview("verification"))
+    monkeypatch.setattr(submission, "read_link_preview", fetch)
+    stamp = int(time.time()) - 40
+    url = "https://mp.weixin.qq.com/s/article"
+    svc.observe_event(api, event(1, stamp, f"投个稿 {url}?scene=1"))
+    svc.observe_event(api, event(2, stamp + 1, "刚才去吃饭了", user=12))
+    await finish(svc)
+    svc.gateway.chat.assert_not_called()
+
+    svc.observe_event(api, event(3, stamp + 3, url + "?scene=2"))
+    svc.observe_event(api, event(4, stamp + 4, "校图书馆周五开放到晚上十一点", user=12,
+                                 segments=({"type": "reply", "data": {"id": "3"}},)))
+    await asyncio.sleep(0)
+    svc.gateway.chat.assert_not_called()
+    await finish(svc)
+    svc.gateway.chat.assert_called_once()
+    payload = json.loads(svc.gateway.chat.call_args.args[0][1]["content"])
+    assert [row["正文"] for row in payload["群消息"]] == [url + "?scene=2", "校图书馆周五开放到晚上十一点"]
+
+    svc.observe_event(api, event(5, stamp + 5, url + "?scene=3"))
+    await finish(svc)
+    svc.gateway.chat.assert_called_once()
+    assert fetch.await_count == 2
+    api.send_private_msg.assert_not_awaited()
+
+
+async def test_wechat_simultaneous_shares_review_once_even_when_rejected(runner, monkeypatch):
+    svc, api = runner
+    svc.gateway.chat.return_value = json.dumps({"suggest": False, "editorial_score": 1})
+    calls = 0
+    both_fetching = asyncio.Event()
+
+    async def preview(_):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            both_fetching.set()
+        await asyncio.wait_for(both_fetching.wait(), timeout=1)
+        return LinkPreview("metadata", "校图书馆开放时间调整")
+
+    monkeypatch.setattr(submission, "read_link_preview", preview)
+    stamp = int(time.time())
+    for mid in (1, 2):
+        svc.observe_event(api, event(mid, stamp, f"https://mp.weixin.qq.com/s/article?scene={mid}"))
+    await finish(svc)
+    svc.gateway.chat.assert_called_once()
+    api.send_private_msg.assert_not_awaited()
+
+
+def test_wechat_long_article_key_keeps_issue_position_and_requires_complete_identity():
+    url = "https://mp.weixin.qq.com/s?__biz=MzAb%3D%3D&mid=1000&idx=1&sn=" + "a" * 32
+    tracked = url.replace("?", "?scene=12&", 1)
+    assert wechat_article_key(url) == wechat_article_key(tracked)
+    assert wechat_article_key(url) != wechat_article_key(url.replace("idx=1", "idx=2"))
+    assert wechat_article_key(url) != wechat_article_key(url.split("&sn=")[0])
+
+
+@pytest.mark.parametrize("html,expected", [
+    ('<meta property="og:title" content="校园活动"><div id="js_content">讲座周五举办</div>',
+     LinkPreview("body", "校园活动\n讲座周五举办")),
+    ('<meta property="og:title" content="校园活动"><meta property="og:description" content="周五开放报名">',
+     LinkPreview("metadata", "校园活动\n周五开放报名")),
+    ("<title>微信公众平台</title><div>当前环境异常，完成验证后即可继续访问</div>", LinkPreview("verification")),
+    ("<title>微信公众平台</title><div>此内容已被发布者删除</div>", LinkPreview()),
+])
+def test_wechat_preview_distinguishes_body_metadata_and_inaccessible_pages(html, expected):
+    assert _wechat_preview(html.encode(), "utf-8") == expected
 
 
 @pytest.mark.parametrize("suggest,score,delivered", [
@@ -176,7 +281,7 @@ async def test_link_with_no_page_looks_for_matching_qq_summary(runner, monkeypat
 ])
 async def test_push_requires_an_explicit_publishable_score(runner, monkeypatch, suggest, score, delivered):
     svc, api = runner
-    monkeypatch.setattr(submission, "read_link_preview", AsyncMock(return_value="新活动通知"))
+    monkeypatch.setattr(submission, "read_link_preview", AsyncMock(return_value=LinkPreview("body", "新活动通知")))
     result = json.loads(svc.gateway.chat.return_value)
     result.update(suggest=suggest, editorial_score=score)
     svc.gateway.chat.return_value = json.dumps(result)
@@ -201,6 +306,7 @@ async def test_editor_mode_only_delivers_content_to_the_duty_roster(runner, edit
     assert [call.args for call in api.send_private_msg.await_args_list] == [
         (qq, "【疑似投稿】校园新消息\n部分教学楼延长晚间开放时间。") for qq in expected
     ]
+    assert all(call.kwargs == {"group_id": GROUP_ID} for call in api.send_private_msg.await_args_list)
 
 
 @pytest.mark.parametrize("offsets,positive", [((), False), ((-61, 60), True), ((-60, 60), False)])
@@ -215,9 +321,51 @@ async def test_image_requires_exactly_one_text_in_both_directions(runner, offset
     assert svc.gateway.chat.call_count == int(positive)
     assert api.send_private_msg.await_count == int(positive)
     if positive:
+        svc.vision.ocr_image.assert_not_awaited()
         payload = json.loads(svc.gateway.chat.call_args.args[0][1]["content"])
         assert payload["关联图片内容"] == "截图说明教室开放时间延长"
         assert [row["正文"] for row in payload["群消息"]] == ["", "原始素材 60"]
+
+
+@pytest.mark.parametrize("scanned,score", [("磁盘清理完成", None), ("教室开放通\n知", 1), ("教室开放通\n知", 2)])
+async def test_standalone_image_ocr_gates_multimodal_review(runner, scanned, score):
+    svc, api = runner
+    svc.delay = 0.02
+    stamp = int(time.time()) - 40
+    image_url = "data:image/jpeg;base64,cGljdHVyZQ=="
+    svc.vision.ocr_image.return_value = scanned, image_url
+    result = json.loads(svc.gateway.chat.return_value)
+    svc.vision.ask_image_json.return_value = {**result, "source": 2, "editorial_score": score}
+    for row in (event(1, stamp - 240, "窗口外"), event(2, stamp - 120, "有人问晚上几点关门"),
+                event(3, stamp, segments=(IMAGE,)), event(4, stamp, "其他群", group=20)):
+        svc.observe_event(api, row)
+    await asyncio.sleep(0)
+    svc.vision.ocr_image.assert_not_awaited()
+    await finish(svc)
+    svc.vision.ocr_image.assert_awaited_once_with(api, "image")
+    svc.vision.resolve_slots.assert_not_awaited()
+    svc.gateway.chat.assert_not_called()
+    assert svc.vision.ask_image_json.await_count == int(score is not None)
+    assert api.send_private_msg.await_count == int(score == 2)
+    if score is not None:
+        actual_url, prompt = svc.vision.ask_image_json.await_args.args
+        assert actual_url == image_url
+        assert "已有证据给整数分" in prompt
+        payload = json.loads(prompt.splitlines()[-1])
+        assert payload["图片OCR"] == scanned
+        assert payload["触发序号"] == 2 and payload["群消息"][1]["图片"] is True
+        assert [row["正文"] for row in payload["群消息"]] == ["有人问晚上几点关门", ""]
+    if score == 2:
+        assert api.send_private_msg.await_args.args[1].startswith("【疑似投稿】")
+
+
+async def test_multiple_images_without_captions_do_not_enter_single_image_ocr(runner):
+    svc, api = runner
+    svc.observe_event(api, event(1, int(time.time()), segments=(IMAGE, IMAGE)))
+    await finish(svc)
+    svc.vision.ocr_image.assert_not_awaited()
+    svc.vision.ask_image_json.assert_not_awaited()
+    api.send_private_msg.assert_not_awaited()
 
 
 async def test_image_history_gap_and_admin_mode_without_roster_lookup(runner):
