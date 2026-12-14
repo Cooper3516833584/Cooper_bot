@@ -494,10 +494,10 @@ class ManuscriptReviewService:
 
     async def _notify_editors(self, api) -> None:
         message = []
-        for user_id in self.notify_users:
+        for index, user_id in enumerate(self.notify_users):
+            if index:
+                message.append({"type": "text", "data": {"text": " "}})
             message.append({"type": "at", "data": {"qq": str(user_id)}})
-            message.append({"type": "text", "data": {"text": " "}})
-        message.append({"type": "text", "data": {"text": "审稿结果已发，请查收。"}})
         await self._send_review_message(api, message, "提醒")
 
 

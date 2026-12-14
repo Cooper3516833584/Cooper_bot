@@ -34,9 +34,11 @@ class GroupSpeechService:
 
     group_id = GROUP_ID
 
-    def __init__(self, log, *, db_path=None, admins=None, history_service=None):
+    def __init__(self, log, *, group_id=GROUP_ID, db_path=None, admins=None, history_service=None):
         self.log = log
-        self.db_path = Path(db_path) if db_path is not None else config.DATABASES_DIR / "group_speech.sqlite3"
+        self.group_id = group_id
+        db_name = "group_speech.sqlite3" if group_id == GROUP_ID else f"group_speech_{group_id}.sqlite3"
+        self.db_path = Path(db_path) if db_path is not None else config.DATABASES_DIR / db_name
         self.admins = admins
         self.history = history_service if history_service is not None else MessageHistoryService()
         self._db_lock = asyncio.Lock()
@@ -67,10 +69,9 @@ class GroupSpeechService:
         finally:
             conn.close()
 
-    @staticmethod
-    def _row(evt):
+    def _row(self, evt):
         try:
-            if int(evt.get("group_id") or 0) != GROUP_ID:
+            if int(evt.get("group_id") or 0) != self.group_id:
                 return None
             mid = evt.get("message_id")
             uid, stamp = evt.get("user_id"), evt.get("time")
@@ -97,9 +98,9 @@ class GroupSpeechService:
 
     async def _backfill(self, api, lower, upper):
         async def insert_page(events):
-            await self._insert([self._row(evt) for evt in events])
+            await self._insert([row for evt in events if (row := self._row(evt)) is not None])
 
-        result = await self.history.fetch(api, scene="group", target_id=GROUP_ID,
+        result = await self.history.fetch(api, scene="group", target_id=self.group_id,
                                           lower=lower, upper=upper, on_page=insert_page)
         if result.complete and result.floor is not None:
             def record_floor(c):
@@ -112,7 +113,7 @@ class GroupSpeechService:
         stored = await self._db(lambda c: c.execute("SELECT chunks FROM reports WHERE end_ts=?", (end,)).fetchone())
         if stored:
             return json.loads(stored[0])
-        members = response_data(await api.get_group_member_list(GROUP_ID))
+        members = response_data(await api.get_group_member_list(self.group_id))
         if not isinstance(members, list) or not members:
             return None
         counts = dict(await self._db(lambda c: c.execute(
@@ -138,7 +139,7 @@ class GroupSpeechService:
         start_text = datetime.fromtimestamp(end - WEEK, TZ).strftime("%Y-%m-%d %H:%M")
         end_text = datetime.fromtimestamp(end, TZ).strftime("%Y-%m-%d %H:%M")
         period = f"{start_text} 至 {end_text}（北京时间，不含结束时刻）"
-        header = (f"群 {GROUP_ID} 每周发言统计\n{period}\n"
+        header = (f"群 {self.group_id} 每周发言统计\n{period}\n"
                   f"本周消息共 {sum(counts.values())} 条；当前群成员 {len(roster)} 人；不足50条 {len(low)} 人。\n"
                   "不足50条名单（含零发言成员）：\n")
         floor = await self._db(lambda c: c.execute("SELECT value FROM meta WHERE key='history_floor'").fetchone())
@@ -185,13 +186,13 @@ class GroupSpeechService:
                     return
                 delivered = set(await self._db(lambda c: c.execute("SELECT admin,part FROM delivered WHERE end_ts=?", (end,)).fetchall()))
                 for part, chunk in enumerate(chunks):
-                    if (GROUP_ID, part) in delivered:
+                    if (self.group_id, part) in delivered:
                         continue
-                    data = response_data(await api.send_group_msg(GROUP_ID, chunk))
+                    data = response_data(await api.send_group_msg(self.group_id, chunk))
                     if not isinstance(data, dict) or not data.get("message_id"):
                         self.log.warning("群发言统计：报告发送未确认，稍后重试")
                         return
-                    await self._db(lambda c: c.execute("INSERT OR IGNORE INTO delivered VALUES(?,?,?)", (end, GROUP_ID, part)))
+                    await self._db(lambda c: c.execute("INSERT OR IGNORE INTO delivered VALUES(?,?,?)", (end, self.group_id, part)))
                 end += WEEK
                 await self._db(lambda c: c.execute("UPDATE meta SET value=? WHERE key='next_end'", (end,)))
 

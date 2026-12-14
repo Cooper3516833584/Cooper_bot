@@ -22,6 +22,7 @@ from cooper_bot.core.config import (
     QQ_RECOVERY_GROUP_IDS,
     QQ_RECOVERY_PRIVATE_IDS,
     MANUSCRIPT_REVIEW_EXTRA_GROUP_IDS,
+    EDITORIAL_WORKFLOW_EXTRA_GROUP_IDS,
 )
 from cooper_bot.core.router import build_ctx, get_text
 from cooper_bot.core.onebot import OneBotAPI
@@ -35,6 +36,7 @@ from cooper_bot.modules.ai.aisvc import AIService
 from cooper_bot.modules.ai.search_bridge import start_kimi_search_bridge
 from cooper_bot.modules.calendar.daily_calendar import DailyCalendarService
 from cooper_bot.modules.calendar.editor_duty import EditorDutyService
+from cooper_bot.modules.calendar.editorial_replica import create_replica
 from cooper_bot.modules.calendar.group_speech import GroupSpeechService
 from cooper_bot.modules.calendar.manuscript_review import ManuscriptReviewService
 from cooper_bot.modules.calendar.submission import GROUP_ID as SUBMISSION_GROUP_ID, SubmissionService
@@ -204,27 +206,44 @@ async def run_forever():
     history_service = MessageHistoryService(state_path=STATE_DIR / "context_history_state.json",
                                             store=RecoveryStore(STATE_DIR / "qq_recovery.sqlite3"))
     aisvc.message_history = history_service
-    speech_service = GroupSpeechService(log, history_service=history_service)
-    topic_reminder_service = TopicReminderService(log)
     try:
         editor_duty_service = EditorDutyService(log)
     except Exception as e:
         editor_duty_service = None
         log.warning(f"编辑值班提醒初始化失败: {type(e).__name__}")
+    media_group_id = editor_duty_service.group_id if editor_duty_service is not None else 0
+    speech_service = None
     submission_service = None
-    if editor_duty_service is not None and editor_duty_service.group_id == SUBMISSION_GROUP_ID:
+    topic_state = f"{media_group_id}.json" if media_group_id and media_group_id != SUBMISSION_GROUP_ID else "state.json"
+    topic_reminder_service = TopicReminderService(log, state_path=STATE_DIR / "topic_reminder" / topic_state)
+    if media_group_id:
+        speech_service = GroupSpeechService(log, group_id=media_group_id, history_service=history_service)
         submission_service = SubmissionService(log, editor_duty=editor_duty_service, history=history_service,
-                                               gateway=aisvc.gateway, vision=vision_skill)
+                                               gateway=aisvc.gateway, vision=vision_skill, group_id=media_group_id)
+        log.info("媒体群功能已启用")
         if submission_service.mode == "admin":
             log.info(f"投稿线索管理员测试模式，接收人数={len(submission_service.admins)}")
         elif submission_service.mode == "editors":
             log.info("投稿线索按排班私聊当值编辑")
 
+    editorial_replicas = []
+    for group_id in sorted(EDITORIAL_WORKFLOW_EXTRA_GROUP_IDS - {media_group_id}):
+        try:
+            editorial_replicas.append(create_replica(
+                log, group_id, history=history_service, gateway=aisvc.gateway, vision=vision_skill,
+                roster_group_id=media_group_id or group_id,
+            ))
+        except (OSError, ValueError) as exc:
+            log.warning(f"额外群媒体功能初始化失败：群 {group_id} ({type(exc).__name__})")
+    if editorial_replicas:
+        log.info(f"额外群媒体功能已启用（{len(editorial_replicas)} 个群）")
+
     search_bridge = None
     manuscript_reviews = {}
     review_group_ids = set(MANUSCRIPT_REVIEW_EXTRA_GROUP_IDS)
-    if editor_duty_service is not None and editor_duty_service.group_id == SUBMISSION_GROUP_ID:
-        review_group_ids.add(SUBMISSION_GROUP_ID)
+    review_group_ids.update(replica.group_id for replica in editorial_replicas)
+    if media_group_id:
+        review_group_ids.add(media_group_id)
     if review_group_ids:
         rules_path = PRIVATE_CONFIG_DIR / "calendar" / "manuscript_review_rules.txt"
         try:
@@ -277,6 +296,7 @@ async def run_forever():
             topic_reminder_service=topic_reminder_service,
             submission_service=submission_service,
             manuscript_reviews=manuscript_reviews,
+            editorial_replicas=editorial_replicas,
         )
     finally:
         context_cleanup.cancel()
@@ -300,9 +320,23 @@ async def _run_bot_loop(
     topic_reminder_service=None,
     submission_service=None,
     manuscript_reviews=None,
+    editorial_replicas=(),
 ):
     global _POST_SYNC_TASK
     manuscript_reviews = manuscript_reviews or {}
+    speech_groups = {replica.group_id: replica.speech for replica in editorial_replicas}
+    duty_groups = {replica.group_id: replica.editor_duty for replica in editorial_replicas}
+    submission_groups = {replica.group_id: replica.submission for replica in editorial_replicas}
+    if speech_service is not None:
+        speech_groups[speech_service.group_id] = speech_service
+    if editor_duty_service is not None:
+        duty_groups[editor_duty_service.group_id] = editor_duty_service
+    if submission_service is not None:
+        submission_groups[submission_service.group_id] = submission_service
+    editorial_schedulers = [*duty_groups.values(), *speech_groups.values()]
+    if topic_reminder_service is not None:
+        editorial_schedulers.append(topic_reminder_service)
+    editorial_schedulers.extend(replica.topics for replica in editorial_replicas)
 
     try:
         kimi_report = await aisvc.load_kimi_capability_cache()
@@ -393,8 +427,8 @@ async def _run_bot_loop(
                                 getattr(aisvc, "observe_send_ack", None))
                 if history_service is not None:
                     history_service.on_connect()
-                if submission_service is not None:
-                    submission_service.on_connect()
+                for submissions in submission_groups.values():
+                    submissions.on_connect()
                 for review in manuscript_reviews.values():
                     review.on_connect(connected_at)
                 logsvc = LogService(LOG_DIR, log)
@@ -425,15 +459,15 @@ async def _run_bot_loop(
                         conv_locks.pop(k, None)
                     last_conv_lock_sweep = now_ts
 
-                async def _observe_editor_duty(data: dict):
+                async def _observe_editor_duty(duty, data: dict):
                     try:
-                        await editor_duty_service.observe_event(api, data)
+                        await duty.observe_event(api, data)
                     except Exception as e:
                         log.warning(f"编辑值班消息记录失败: {type(e).__name__}")
 
-                async def _observe_speech(data: dict):
+                async def _observe_speech(speech, data: dict):
                     try:
-                        await speech_service.observe_event(data)
+                        await speech.observe_event(data)
                     except Exception as exc:
                         log.warning(f"群发言统计记录失败: {type(exc).__name__}")
 
@@ -607,18 +641,9 @@ async def _run_bot_loop(
                 scheduler_task = asyncio.create_task(handin.scheduler_loop(api))
                 calendar_task = asyncio.create_task(calendar_service.scheduler_loop(api))
                 email_notify_task = asyncio.create_task(email_notify_service.scheduler_loop(api))
-                editor_duty_task = (
-                    asyncio.create_task(editor_duty_service.scheduler_loop(api))
-                    if editor_duty_service is not None else None
-                )
-                speech_task = (
-                    asyncio.create_task(speech_service.scheduler_loop(api))
-                    if speech_service is not None else None
-                )
-                topic_reminder_task = (
-                    asyncio.create_task(topic_reminder_service.scheduler_loop(api))
-                    if topic_reminder_service is not None else None
-                )
+                editorial_tasks = [
+                    asyncio.create_task(service.scheduler_loop(api)) for service in editorial_schedulers
+                ]
                 _schedule_recovery()
 
                 try:
@@ -649,8 +674,8 @@ async def _run_bot_loop(
                                         for review in manuscript_reviews.values():
                                             review.on_connect(connected_at)
                                         _schedule_recovery()
-                                        if editor_duty_service is not None:
-                                            editor_duty_service.request_recovery()
+                                        for duty in duty_groups.values():
+                                            duty.request_recovery()
                                     qq_online = online
 
                             if "echo" in data:
@@ -668,12 +693,13 @@ async def _run_bot_loop(
                                     context_visible = await history_service.observe_context(data)
                                 except Exception as exc:
                                     log.warning(f"QQ 上下文落盘失败: {type(exc).__name__}")
-                            if speech_service is not None and str(data.get("group_id")) == str(speech_service.group_id):
-                                speech_observation = asyncio.create_task(_observe_speech(data))
+                            group_id = positive_id(data.get("group_id"))
+                            if (speech := speech_groups.get(group_id)) is not None:
+                                speech_observation = asyncio.create_task(_observe_speech(speech, data))
                                 inflight.add(speech_observation)
                                 speech_observation.add_done_callback(lambda t: inflight.discard(t))
-                            if editor_duty_service is not None and str(data.get("group_id")) == str(editor_duty_service.group_id):
-                                duty_observation = asyncio.create_task(_observe_editor_duty(data))
+                            if (duty := duty_groups.get(group_id)) is not None:
+                                duty_observation = asyncio.create_task(_observe_editor_duty(duty, data))
                                 inflight.add(duty_observation)
                                 duty_observation.add_done_callback(lambda t: inflight.discard(t))
                             if (_observe_chat_stream(aisvc, vision_skill, data) if context_visible else is_self_message(data)):
@@ -682,10 +708,11 @@ async def _run_bot_loop(
                             text = get_text(data)
                             if recovery_store is not None and not mark_replay(data, connected_at, text):
                                 continue
-                            if submission_service is not None and not data.get("_qq_replayed"):
-                                submission_service.observe_event(api, data)
-                            if manuscript_reviews and not data.get("_qq_replayed"):
-                                review = manuscript_reviews.get(positive_id(data.get("group_id")))
+                            if not data.get("_qq_replayed"):
+                                submissions = submission_groups.get(group_id)
+                                if submissions is not None:
+                                    submissions.observe_event(api, data)
+                                review = manuscript_reviews.get(group_id)
                                 if review is not None:
                                     review.observe_event(api, data)
                             ctx = build_ctx(data, perm=perm)
@@ -721,19 +748,13 @@ async def _run_bot_loop(
                     if recovery_task is not None:
                         recovery_task.cancel()
                         await asyncio.gather(recovery_task, return_exceptions=True)
-                    if submission_service is not None:
-                        await submission_service.close()
+                    for submissions in submission_groups.values():
+                        await submissions.close()
                     for review in manuscript_reviews.values():
                         await review.close()
-                    if topic_reminder_task is not None:
-                        topic_reminder_task.cancel()
-                        await asyncio.gather(topic_reminder_task, return_exceptions=True)
-                    if speech_task is not None:
-                        speech_task.cancel()
-                        await asyncio.gather(speech_task, return_exceptions=True)
-                    if editor_duty_task is not None:
-                        editor_duty_task.cancel()
-                        await asyncio.gather(editor_duty_task, return_exceptions=True)
+                    for task in editorial_tasks:
+                        task.cancel()
+                    await asyncio.gather(*editorial_tasks, return_exceptions=True)
                     if moderation_service is not None:
                         await moderation_service.close()
                     for t in (cleanup_task, scheduler_task, calendar_task, email_notify_task):

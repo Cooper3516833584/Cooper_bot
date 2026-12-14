@@ -30,6 +30,8 @@ Kimi 默认使用 `public_home_security.example.toml` 和 `public.md.example`（
 | `wiki/1037wiki_categories.json` | Wiki 分类资源 | 按工具原有加载方式 |
 | `url_and_token.txt`、`1037wiki_refresh_token.txt` | Wiki 认证，保留自动刷新写回格式 | 按工具原有加载方式 |
 
+主媒体群由 calendar/editor_duty_config.json 的 group_id 指定。迁移时同步修改选题提醒和每日历的目标群。可在 settings.env 中配置 EDITORIAL_WORKFLOW_EXTRA_GROUP_IDS，为其他群启用相同流程。各群独立读写 QQ 群历史与任务状态。群聊和文件、链接摘要的提示词覆盖、日历和复读规则需在各自配置中增加目标群条目。
+
 环境变量优先级：**已有系统环境变量 > `secrets.env` > `settings.env` > 代码中的通用默认值**。
 保留 `secrets.env` 中旧功能键的兼容性，但维护新设置时请放进 `settings.env`，避免重复定义。
 文件中的空值按原有解析规则回退到默认值。示例中的空群列表、零值目标不会启用定向提醒。
@@ -40,7 +42,7 @@ AI 提示词的完整目录、变量和生效范围见 [PROMPTS.md](PROMPTS.md)�
 `MEMORY_PROBE_SCOPE` 和 `MEMORY_PROBE_ACTOR` 仅供手动诊断脚本使用，也可用命令行参数覆盖。
 `LAUNCHER_PYTHON_PATH` 和 `LAUNCHER_PY_PATH` 可指定 Windows 启动器使用的解释器。
 
-群 `798977395` 的投稿线索提醒沿用编辑排班。`submission_delivery` 设为 `editors` 时私聊当值编辑，设为 `admin` 时仅私聊 `ADMIN_USERS`，省略时采用 `admin`。设为 `off` 可关闭提醒。私聊正文包含标题、事实摘要和可用的原链接。
+媒体群的投稿线索提醒沿用编辑排班。`submission_delivery` 设为 `editors` 时私聊当值编辑，设为 `admin` 时仅私聊 `ADMIN_USERS`，省略时采用 `admin`。设为 `off` 可关闭提醒。私聊正文包含标题、事实摘要和可用的原链接。
 
 飞书只读 MCP 默认关闭。凭证只能放在 `config/private/feishu/credentials.json`，不得放入 `secrets.env`；详见 [飞书只读 MCP 部署与回滚](../docs/feishu_readonly_mcp.md)。
 选题提醒独立使用上述凭证，通过飞书只读记录查询 API 获取结构化数据，不依赖 Kimi 或其飞书开关。成员按“负责人或参与人＋立项日期”统计立项。完成状态为“已送审待发布”或“已发布”，且结项日期在本月、不晚于播报时刻的选题计为完成（每月15日起展示）。部长按系统创建人、创建时间统计前天零点至播报时刻的新增数。缺失日期的相关记录会提示未计入。测试期保持 `admin_only: true`；确认后才设为 `false` 并填写目标 `group_id`。未启用或管理员为空时不会转发到群。断线重连后仅补发当天22:50后的报告，发送结果不明时保留状态避免自动重发；状态位于 `runtime/state/topic_reminder/state.json`，不会上传 Git。真实表标识及名单仅填写在私有配置中。

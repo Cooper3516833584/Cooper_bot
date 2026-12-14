@@ -2,6 +2,7 @@
   "enabled": false,
   "admin_only": true,
   "group_id": 0,
+  "verify_mentions_in_group": false,
   "app_token": "",
   "table_id": "",
   "members": ["成员甲", "成员乙"],

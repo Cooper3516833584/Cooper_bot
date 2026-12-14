@@ -5,11 +5,13 @@
   "odd_week_monday": "2026-10-12",
   "excluded_editor_ids": [],
   "editor_overrides": {},
+  "editor_schedule_cards": {},
   "qzone_unavailable_policy": "group_only",
   "submission_delivery": "admin",
   "_help": [
     "填写自己的 group_id 和 publisher_id 后再启用。",
     "目标账号变更需要重启；其余设置沿用原有重读行为。",
-    "editor_overrides 的键是 YYYY-MM-DD，值是当天临时值班编辑的 QQ 号。"
+    "editor_overrides 的键是 YYYY-MM-DD，值是当天临时值班编辑的 QQ 号。",
+    "editor_schedule_cards 的键是 QQ 号，值是周几和单双周标记，在当前群名片没有排班标记时使用。"
   ]
 }

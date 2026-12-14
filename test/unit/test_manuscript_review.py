@@ -213,6 +213,7 @@ async def test_draft_reaction_and_editor_notification_order(via_forward, result_
     if result_confirmed:
         assert order[3][0] == "notification"
         assert [part["data"]["qq"] for part in order[3][1] if part["type"] == "at"] == ["101", "102", "103"]
+        assert "".join(part["data"]["text"] for part in order[3][1] if part["type"] == "text").strip() == ""
         assert api.send_group_msg.await_count == 2
     else:
         assert len(order) == 3 and api.send_group_msg.await_count == 1

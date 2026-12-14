@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from cooper_bot.core.config import EDITOR_DUTY_CONFIG_PATH, STATE_DIR, TIMEZONE
 from cooper_bot.modules.ai.message_context import is_self_message
+from cooper_bot.modules.calendar.group_speech import GROUP_ID as LEGACY_MEDIA_GROUP_ID
 
 
 _TZ = ZoneInfo(TIMEZONE)
@@ -61,13 +62,15 @@ def _data(response):
 
 
 class EditorDutyService:
-    def __init__(self, log, *, config_path=None, state_path=None):
+    def __init__(self, log, *, config_path=None, state_path=None, group_id=None, roster_group_id=None):
         self.log = log
         self.config_path = Path(config_path or EDITOR_DUTY_CONFIG_PATH)
         cfg = self._config()
-        self.group_id = self._positive_id(cfg.get("group_id"))
+        self.group_id = self._positive_id(cfg.get("group_id") if group_id is None else group_id)
+        self.roster_group_id = self._positive_id(roster_group_id) or self.group_id
         self.publisher_id = self._positive_id(cfg.get("publisher_id"))
-        self.state_path = Path(state_path or STATE_DIR / "editor_duty" / "state.json")
+        state_name = f"{self.group_id}.json" if self.group_id and self.group_id != LEGACY_MEDIA_GROUP_ID else "state.json"
+        self.state_path = Path(state_path or STATE_DIR / "editor_duty" / state_name)
         self._state = self._load_json(self.state_path, {"days": {}})
         if not isinstance(self._state.get("days"), dict):
             raise ValueError("invalid editor duty state")
@@ -320,13 +323,22 @@ class EditorDutyService:
             return {override} if present else set()
         entry = self._state["days"].get(day.isoformat(), {})
         substitute = entry.get("morning_editor", entry.get("morning", {})).get("user_id") if slot == "evening" else None
-        if substitute in excluded:
-            substitute = None
-        return {int(member["user_id"]) for member in members if member.get("user_id")
-                and int(member["user_id"]) not in excluded
-                and (int(member["user_id"]) == substitute if substitute and substitute != self.publisher_id
-                     else editor_on_duty(str(member.get("card") or ""), day,
-                                         date.fromisoformat(cfg["odd_week_monday"])))}
+        member_cards = {uid: str(member.get("card") or "") for member in members if isinstance(member, dict)
+                        and (uid := self._positive_id(member.get("user_id"))) and uid not in excluded}
+        if substitute and substitute not in excluded and substitute != self.publisher_id:
+            return {substitute} if substitute in member_cards else set()
+        configured_cards = cfg.get("editor_schedule_cards")
+        roster_cards = {self._positive_id(uid): card for uid, card in configured_cards.items()
+                        if isinstance(card, str) and _CARD.search(card)} if isinstance(configured_cards, dict) else {}
+        if self.roster_group_id != self.group_id:
+            roster = _data(await api.get_group_member_list(self.roster_group_id))
+            if not isinstance(roster, list):
+                return None
+            roster_cards.update((self._positive_id(member.get("user_id")), card) for member in roster
+                                if isinstance(member, dict) and _CARD.search(card := str(member.get("card") or "")))
+        odd_monday = date.fromisoformat(cfg["odd_week_monday"])
+        return {uid for uid, card in member_cards.items()
+                if editor_on_duty(card if _CARD.search(card) else roster_cards.get(uid, card), day, odd_monday)}
 
     async def check_once(self, api, now):
         cfg = self._config()

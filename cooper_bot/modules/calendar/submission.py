@@ -150,8 +150,11 @@ class _Message:
 
 
 class SubmissionService:
-    def __init__(self, log, *, editor_duty, history, gateway, vision, admins=ADMIN_USERS, delay=60):
+    def __init__(self, log, *, editor_duty, history, gateway, vision, admins=ADMIN_USERS, delay=60,
+                 group_id=GROUP_ID, submission_tag=_SUBMISSION_TAG):
         self.log = log
+        self.group_id = group_id
+        self._submission_tag = submission_tag
         self.editor_duty = editor_duty
         self.history = history
         self.gateway = gateway
@@ -181,10 +184,10 @@ class SubmissionService:
         self._rows.clear()
 
     def observe_event(self, api, event):
-        if (self.editor_duty.group_id != GROUP_ID or self.mode not in ("admin", "editors")
+        if (self.editor_duty.group_id != self.group_id or self.mode not in ("admin", "editors")
                 or (self.mode == "admin" and not self.admins)
                 or event.get("post_type") != "message" or event.get("message_type") != "group"
-                or positive_id(event.get("group_id")) != GROUP_ID):
+                or positive_id(event.get("group_id")) != self.group_id):
             return
         row = _Message.from_event(event)
         bot = positive_id(event.get("self_id"))
@@ -213,7 +216,7 @@ class SubmissionService:
         rows = {}
         complete = lower >= self._history_start
         if not complete:
-            result = await self.history.fetch(api, scene="group", target_id=GROUP_ID, bot_id=bot,
+            result = await self.history.fetch(api, scene="group", target_id=self.group_id, bot_id=bot,
                                               lower=lower, upper=upper + 1, limit=_MAX_ROWS, max_pages=8)
             for event in result.messages:
                 if row := _Message.from_event(event):
@@ -246,7 +249,7 @@ class SubmissionService:
         if (not isinstance(response, dict) or response.get("status") != "ok"
                 or type(response.get("retcode")) is not int or response["retcode"] != 0):
             return cards
-        event = MessageHistoryService._event(response.get("data"), "group", GROUP_ID, bot)
+        event = MessageHistoryService._event(response.get("data"), "group", self.group_id, bot)
         if not event or message_id(event.get("message_id")) != row.id or event["user_id"] != row.user:
             return cards
         if fetched := _Message.from_event(event):
@@ -490,7 +493,7 @@ class SubmissionService:
         history_failed = False
         if store := getattr(self.history, "store", None):
             try:
-                history = await store.sent_private_texts(bot, _SUBMISSION_TAG, lower, int(now.timestamp()))
+                history = await store.sent_private_texts(bot, self._submission_tag, lower, int(now.timestamp()))
             except Exception:
                 history_failed = True
 
@@ -503,9 +506,9 @@ class SubmissionService:
         for text in dict.fromkeys((*reversed(self._delivered_today), *history)):
             header, _, body = text.partition("\n")
             body_lines = [line for line in body.splitlines() if line and not _web_url(line)]
-            if not header.startswith(_SUBMISSION_TAG) or not body_lines:
+            if not header.startswith(self._submission_tag) or not body_lines:
                 continue
-            old_title = header.removeprefix(_SUBMISSION_TAG)
+            old_title = header.removeprefix(self._submission_tag)
             old_summary = " ".join(body_lines)
             if self._result_text(old_title).casefold() == draft_title and draft_summary in {
                 self._result_text(body_lines[0]).casefold(), self._result_text(old_summary).casefold(),
@@ -559,7 +562,7 @@ class SubmissionService:
                 return True
             if await self._duplicate_today(bot, title, summary, links, keys):
                 return True
-            lines = [f"{_SUBMISSION_TAG}{title}", summary, *links[:1]]
+            lines = [f"{self._submission_tag}{title}", summary, *links[:1]]
             if extra := await self._search_addendum(title, summary):
                 addition, source_url = extra
                 lines.insert(2, addition)

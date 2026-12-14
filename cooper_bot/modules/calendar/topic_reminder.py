@@ -12,6 +12,7 @@ import aiohttp
 
 from cooper_bot.core import config
 from cooper_bot.modules.ai.feishu_secrets import load_feishu_credentials
+from cooper_bot.modules.ai.message_context import positive_id
 
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -150,8 +151,8 @@ def _render_review_alert(review, recipients):
     scheduler, table_editor = recipients
     lines = [
         f"📝 新增{review['new_count']}条「{_PENDING_REVIEW}」选题",
-        f"[CQ:at,qq={scheduler}] 请安排发布档期",
-        f"[CQ:at,qq={table_editor}] 请更新表格状态",
+        f"[CQ:at,qq={scheduler}] 请安排发布档期" if scheduler else "请档期负责人安排发布档期",
+        f"[CQ:at,qq={table_editor}] 请更新表格状态" if table_editor else "请选题表编辑更新表格状态",
     ]
     for title in review["titles"]:
         safe_title = title.replace("&", "&amp;").replace("[", "&#91;").replace("]", "&#93;")
@@ -162,8 +163,9 @@ def _render_review_alert(review, recipients):
 
 
 class TopicReminderService:
-    def __init__(self, log, *, config_path=None, state_path=None):
+    def __init__(self, log, *, config_path=None, state_path=None, replica_group_id=None):
         self.log = log
+        self.replica_group_id = replica_group_id
         self.config_path = Path(config_path or config.PRIVATE_CONFIG_DIR / "calendar" / "topic_reminder_config.json")
         self.state_path = Path(state_path or config.STATE_DIR / "topic_reminder" / "state.json")
         self._lock = asyncio.Lock()
@@ -246,12 +248,27 @@ class TopicReminderService:
             records = await self._read_records(cfg)
         return render_reports(records, now, *rosters)
 
+    async def _group_mentions(self, api, group_id, member_qq, reviewers):
+        try:
+            response = await api.get_group_member_list(group_id)
+            rows = response.get("data") if isinstance(response, dict) and response.get("status") == "ok" else None
+        except Exception:
+            rows = None
+        present = {positive_id(row.get("user_id")) for row in rows if isinstance(row, dict)} if isinstance(rows, list) else set()
+        mapped = {name: uid for name, uid in member_qq.items() if positive_id(uid) in present} if isinstance(member_qq, dict) else {}
+        filtered = tuple(uid if uid in present else None for uid in reviewers) if reviewers else None
+        return mapped, filtered
+
     async def check_once(self, api, now):
         now = now.astimezone(TZ)
         async with self._lock:
             cfg = self._load(self.config_path)
             if cfg.get("enabled") is not True or (now.hour, now.minute) < (22, 50):
                 return
+            if self.replica_group_id is not None:
+                if cfg.get("admin_only") is not False:
+                    return
+                cfg["group_id"] = self.replica_group_id
             if cfg.get("admin_only", True) is True:
                 targets = [("private", uid) for uid in sorted(config.ADMIN_USERS) if uid > 0]
             elif cfg.get("admin_only") is False and type(cfg.get("group_id")) is int and cfg["group_id"] > 0:
@@ -288,11 +305,17 @@ class TopicReminderService:
                             result = await api.send_private_msg(target, message)
                         else:
                             if part == 0:
-                                if now.day >= 16:
-                                    message = _mention_pending_members(message, cfg.get("member_qq"))
                                 review = day.get("review")
-                                if recipients and review and review["source"] == source and review["new_count"]:
-                                    message += _render_review_alert(review, recipients)
+                                show_review = bool(recipients and review and review["source"] == source and review["new_count"])
+                                member_qq, reviewers = cfg.get("member_qq"), recipients
+                                if (self.replica_group_id is not None or cfg.get("verify_mentions_in_group") is True) and (
+                                    now.day >= 16 or show_review
+                                ):
+                                    member_qq, reviewers = await self._group_mentions(api, target, member_qq, recipients)
+                                if now.day >= 16:
+                                    message = _mention_pending_members(message, member_qq)
+                                if show_review:
+                                    message += _render_review_alert(review, reviewers)
                             result = await api.send_group_msg(target, message)
                     except Exception:
                         day["deliveries"][key] = "uncertain"
