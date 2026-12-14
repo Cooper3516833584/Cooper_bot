@@ -141,6 +141,26 @@ class RecoveryStore:
         )
         return [json.loads(row[0]) for row in reversed(rows.fetchall())], start
 
+    async def sent_private_texts(self, bot, prefix, lower, upper):
+        return await self._run(self._read_sent_private_texts, str(bot), prefix, lower, upper)
+
+    @staticmethod
+    def _read_sent_private_texts(conn, bot, prefix, lower, upper):
+        rows = conn.execute(
+            "SELECT payload FROM context WHERE bot=? AND scene='private' AND stamp>=? AND stamp<=? "
+            "AND instr(payload, ?) > 0 ORDER BY stamp DESC, rowid DESC",
+            (bot, lower, upper, prefix),
+        )
+        texts = []
+        for (payload,) in rows:
+            event = json.loads(payload)
+            if event.get("post_type") != "message_sent" or str(event.get("user_id")) != bot:
+                continue
+            text = event["message"][0]["data"]["text"]
+            if text.startswith(prefix):
+                texts.append(text)
+        return tuple(dict.fromkeys(texts))
+
     async def forget_context(self, bot, scene, target, before):
         await self._run(lambda conn: conn.execute(
             "DELETE FROM context WHERE bot=? AND scene=? AND target=? AND stamp<=?",

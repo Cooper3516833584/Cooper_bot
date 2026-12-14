@@ -312,9 +312,14 @@ class EditorDutyService:
         members = _data(await api.get_group_member_list(self.group_id))
         if not isinstance(members, list):
             return None
+        excluded = {int(uid) for uid in cfg.get("excluded_editor_ids", [])}
+        overrides = cfg.get("editor_overrides", {})
+        override = self._positive_id(overrides.get(day.isoformat())) if isinstance(overrides, dict) else 0
+        if override and override not in excluded:
+            present = any(self._positive_id(member.get("user_id")) == override for member in members)
+            return {override} if present else set()
         entry = self._state["days"].get(day.isoformat(), {})
         substitute = entry.get("morning_editor", entry.get("morning", {})).get("user_id") if slot == "evening" else None
-        excluded = {int(uid) for uid in cfg.get("excluded_editor_ids", [])}
         if substitute in excluded:
             substitute = None
         return {int(member["user_id"]) for member in members if member.get("user_id")

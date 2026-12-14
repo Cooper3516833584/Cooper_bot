@@ -2,6 +2,7 @@ import asyncio
 import json
 import socket
 import time
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -30,7 +31,7 @@ def runner():
     duty = SimpleNamespace(group_id=GROUP_ID, submission_delivery="admin",
                            editors_on_duty=AsyncMock(return_value={88}))
     history = SimpleNamespace(fetch=AsyncMock(return_value=HistoryResult(False)))
-    gateway = SimpleNamespace(chat=Mock(return_value=json.dumps({
+    gateway = SimpleNamespace(search_web=Mock(return_value=[]), chat=Mock(return_value=json.dumps({
         "suggest": True, "editorial_score": 2, "title": "校园新消息", "summary": "部分教学楼延长晚间开放时间。", "source": 1,
     })))
     vision = SimpleNamespace(ready=True, create_slots_from_event=Mock(return_value=["image"]),
@@ -162,9 +163,9 @@ async def test_link_waits_for_followups_and_preserves_card_preview_and_dedup(run
     await finish(svc)
     svc.observe_event(api, event(6, stamp, url + "。"))
     await finish(svc)
-    fetch.assert_awaited_once_with(url)
-    svc.gateway.chat.assert_called_once()
-    payload = json.loads(svc.gateway.chat.call_args.args[0][1]["content"])
+    assert [call.args for call in fetch.await_args_list] == [(url,), (url,)]
+    assert svc.gateway.chat.call_count == 2
+    payload = json.loads(svc.gateway.chat.call_args_list[0].args[0][1]["content"])
     assert payload["触发"] == "链接"
     assert payload["群消息"][0]["卡片"] == "晚自习教室延时开放 卡片摘要"
     assert payload["群消息"][0]["网页"] == "本科生院网页正文"
@@ -228,7 +229,7 @@ async def test_wechat_bare_link_waits_for_material_then_reviews_only_once(runner
     svc.observe_event(api, event(5, stamp + 5, url + "?scene=3"))
     await finish(svc)
     svc.gateway.chat.assert_called_once()
-    assert fetch.await_count == 2
+    assert fetch.await_count == 3
     api.send_private_msg.assert_not_awaited()
 
 
@@ -289,10 +290,130 @@ async def test_push_requires_an_explicit_publishable_score(runner, monkeypatch, 
     await finish(svc)
     svc.gateway.chat.assert_called_once()
     assert api.send_private_msg.await_count == int(delivered)
+    assert svc.gateway.search_web.call_count == int(delivered)
     if delivered:
         qq, body = api.send_private_msg.await_args.args
         assert qq == 99
         assert body.splitlines() == ["【疑似投稿】校园新消息", "部分教学楼延长晚间开放时间。", "https://ugs.hust.edu.cn/notice.html"]
+
+
+async def test_long_summary_reaches_private_message_in_full(runner):
+    svc, api = runner
+    summary = "教学楼晚间继续开放，学生可凭校园卡进入。" * 9 + "开放至晚上十一点。"
+    assert len(summary) > 160
+    result = json.loads(svc.gateway.chat.return_value)
+    result["summary"] = summary
+    svc.gateway.chat.return_value = json.dumps(result)
+    svc.observe_event(api, event(1, int(time.time()), "投稿，教学楼延长晚间开放时间。"))
+    await finish(svc)
+    api.send_private_msg.assert_awaited_once_with(99, f"【疑似投稿】校园新消息\n{summary}")
+
+
+@pytest.mark.parametrize("outcome", ["matched", "unrelated", "unsupported", "timeout"])
+async def test_web_search_only_adds_supported_facts_to_the_reminder(runner, outcome):
+    svc, api = runner
+    news_url = "https://www.hust.edu.cn/news/opening-hours.htm"
+    evidence = "开放时间统一延长至晚上十一点"
+    initial_result = svc.gateway.chat.return_value
+    supplement = {
+        "source": 1,
+        "evidence": evidence if outcome != "unsupported" else "全校教学楼均通宵开放",
+        "addition": "校方公布，相关教学楼开放至晚上十一点。",
+    }
+    if outcome == "timeout":
+        svc.gateway.search_web.side_effect = TimeoutError
+    else:
+        svc.gateway.search_web.return_value = [{"title": "教学楼开放公告", "url": news_url, "snippet": evidence}]
+        svc.gateway.chat.side_effect = [initial_result, json.dumps({} if outcome == "unrelated" else supplement)]
+    svc.observe_event(api, event(1, int(time.time()), "投稿，部分教学楼延长晚间开放时间。"))
+    await finish(svc)
+
+    svc.gateway.search_web.assert_called_once_with("校园新消息", timeout=6.0)
+    expected = ["【疑似投稿】校园新消息", "部分教学楼延长晚间开放时间。"]
+    if outcome == "matched":
+        expected += [supplement["addition"], news_url]
+        search_input = json.loads(svc.gateway.chat.call_args.args[0][-1]["content"])
+        assert search_input["sources"][0]["snippet"] == evidence
+    assert svc.gateway.chat.call_count == (1 if outcome == "timeout" else 2)
+    api.send_private_msg.assert_awaited_once_with(99, "\n".join(expected))
+
+
+@pytest.mark.parametrize("duplicate", [True, False])
+async def test_today_comparison_precedes_search_and_permits_updates_at_the_same_url(runner, monkeypatch, duplicate):
+    svc, api = runner
+    url = "https://mp.weixin.qq.com/s/updates"
+    monkeypatch.setattr(submission, "read_link_preview", AsyncMock(return_value=LinkPreview("body", "官方通报已发布")))
+    svc.history.store = SimpleNamespace(sent_private_texts=AsyncMock(return_value=(
+        f"【疑似投稿】校园新消息\n部分教学楼延长晚间开放时间。\n{url}?scene=1",
+    )))
+    summary = "原定开放方案有调整。" if duplicate else "校方确认开放时间延至晚上十一点。"
+    review = {**json.loads(svc.gateway.chat.return_value), "summary": summary}
+    calls = []
+
+    def chat(messages, **kwargs):
+        if messages[0]["content"] == submission._DUPLICATE_PROMPT:
+            calls.append("duplicate")
+            payload = json.loads(messages[1]["content"])
+            assert payload["previous"][0]["same_link"] is True
+            return json.dumps({"duplicate": duplicate, "source": 1})
+        return json.dumps(review)
+
+    svc.gateway.chat.side_effect = chat
+    svc.gateway.search_web.side_effect = lambda *args, **kwargs: calls.append("search") or []
+    svc.observe_event(api, event(1, int(time.time()), url + "?scene=2"))
+    await finish(svc)
+    assert calls == (["duplicate"] if duplicate else ["duplicate", "search"])
+    assert api.send_private_msg.await_count == int(not duplicate)
+
+
+async def test_changed_wechat_evidence_can_pass_in_process_duplicate_review(runner, monkeypatch):
+    svc, api = runner
+    url = "https://mp.weixin.qq.com/s/updates"
+    monkeypatch.setattr(submission, "read_link_preview", AsyncMock(side_effect=[
+        LinkPreview("body", "部分教学楼延长晚间开放时间。"), LinkPreview("body", "校方确认开放至晚上十一点。"),
+    ]))
+    initial = json.loads(svc.gateway.chat.return_value)
+    svc.gateway.chat.side_effect = [json.dumps(initial), json.dumps({**initial, "summary": "校方确认开放至晚上十一点。"}),
+                                   json.dumps({"duplicate": False})]
+    for mid in (1, 2):
+        svc.observe_event(api, event(mid, int(time.time()), url))
+        await finish(svc)
+    assert api.send_private_msg.await_count == 2
+
+
+async def test_same_day_concurrent_matches_search_and_send_only_once(runner):
+    svc, api = runner
+    svc.history.store = SimpleNamespace(sent_private_texts=AsyncMock(return_value=()))
+    for mid in (1, 2):
+        svc.observe_event(api, event(mid, int(time.time()), "投稿，部分教学楼延长晚间开放时间。"))
+    await finish(svc)
+    svc.gateway.search_web.assert_called_once()
+    api.send_private_msg.assert_awaited_once()
+
+
+async def test_failed_private_send_does_not_count_as_a_delivered_duplicate(runner):
+    svc, api = runner
+    api.send_private_msg.side_effect = [{"status": "failed", "retcode": 100}, {"status": "ok", "retcode": 0}]
+    for mid in (1, 2):
+        svc.observe_event(api, event(mid, int(time.time()), "投稿，部分教学楼延长晚间开放时间。"))
+        await finish(svc)
+    assert svc.gateway.search_web.call_count == 2
+    assert api.send_private_msg.await_count == 2
+
+
+async def test_daily_duplicate_history_resets_at_local_midnight(runner, monkeypatch):
+    svc, api = runner
+    local_now = datetime(2026, 12, 14, 23, 59, tzinfo=submission._TZ)
+    monkeypatch.setattr(submission, "datetime", SimpleNamespace(now=lambda _: local_now))
+    svc.history.store = SimpleNamespace(sent_private_texts=AsyncMock(return_value=()))
+    keys = {("title", "图书馆通知")}
+    assert await svc._send(api, 9, "图书馆通知", "图书馆延长开放。", (), keys)
+    assert await svc._send(api, 9, "图书馆通知", "图书馆延长开放。", (), keys)
+    local_now = local_now.replace(day=15, hour=0, minute=1)
+    assert await svc._send(api, 9, "图书馆通知", "图书馆延长开放。", (), keys)
+    assert api.send_private_msg.await_count == 2
+    midnight = int(local_now.replace(minute=0).timestamp())
+    svc.history.store.sent_private_texts.assert_awaited_with(9, "【疑似投稿】", midnight, int(local_now.timestamp()))
 
 
 @pytest.mark.parametrize("editors,expected", [({88, 89}, [88, 89]), (set(), []), (None, [])])

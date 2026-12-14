@@ -45,6 +45,23 @@ async def test_disk_context_rolls_by_message_time_and_survives_restart(tmp_path,
     assert normalize_onebot_event(rows[0])[1]["content"] == "新消息"
 
 
+async def test_sent_private_reminders_only_include_bot_outbox_in_window(tmp_path):
+    path = tmp_path / "recovery.sqlite3"
+    store = RecoveryStore(path)
+    tag = "【疑似投稿】"
+    expected = f"{tag}教学楼延长开放\n图书馆亦延长开放。"
+    for mid, stamp, peer, text in [(1, 950, 20, expected), (2, 965, 21, expected),
+                                   (3, 900, 20, f"{tag}上一天的提醒"), (4, 950, 20, "普通私聊")]:
+        await store.observe(event(mid, stamp, scene="private", user=90, post_type="message_sent",
+                                  target_id=peer, message=text), confirmed_send=True)
+    await store.observe(event(5, 950, scene="private", message=f"{tag}他人发来的私聊"))
+    await store.observe(event(6, 950, user=90, post_type="message_sent", message=f"{tag}群消息"))
+    await store.observe(event(7, 950, scene="private", bot=91, user=91, post_type="message_sent",
+                              target_id=20, message=f"{tag}另一个机器人发的提醒"))
+    restored = RecoveryStore(path)
+    assert await restored.sent_private_texts(90, tag, 940, 990) == (expected,)
+
+
 async def test_migration_does_not_read_past_legacy_boundary(tmp_path, monkeypatch):
     monkeypatch.setattr("cooper_bot.modules.history.historysvc.time.time", lambda: 10000)
     service = MessageHistoryService(store=RecoveryStore(tmp_path / "recovery.sqlite3"))

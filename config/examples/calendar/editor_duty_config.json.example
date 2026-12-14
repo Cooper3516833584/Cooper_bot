@@ -4,10 +4,12 @@
   "publisher_id": 0,
   "odd_week_monday": "2026-10-12",
   "excluded_editor_ids": [],
+  "editor_overrides": {},
   "qzone_unavailable_policy": "group_only",
   "submission_delivery": "admin",
   "_help": [
     "填写自己的 group_id 和 publisher_id 后再启用。",
-    "目标账号变更需要重启；其余设置沿用原有重读行为。"
+    "目标账号变更需要重启；其余设置沿用原有重读行为。",
+    "editor_overrides 的键是 YYYY-MM-DD，值是当天临时值班编辑的 QQ 号。"
   ]
 }

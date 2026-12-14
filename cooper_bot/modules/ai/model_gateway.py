@@ -406,6 +406,7 @@ class ModelGateway:
         thinking: bool = False,
         reasoning_effort: Optional[str] = None,
         timeout: float = 60.0,
+        max_tokens: Optional[int] = None,
     ) -> str:
         """OpenAI 兼容的 chat/completions。返回助手文本（可能为空串）。"""
         cfg = self.provider(provider)
@@ -423,6 +424,8 @@ class ModelGateway:
             payload["reasoning_effort"] = str(reasoning_effort or REASONING_EFFORT_HIGH)
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if max_tokens is not None:
+            payload["max_tokens"] = int(max_tokens)
         data = http_post_json(
             join_url(cfg.base_url, "chat/completions"),
             payload,

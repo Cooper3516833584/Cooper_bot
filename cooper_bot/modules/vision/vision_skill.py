@@ -23,9 +23,11 @@ import tempfile
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
 
 from PIL import Image, ImageDraw, UnidentifiedImageError
 
@@ -162,6 +164,9 @@ _VISION_MAX_OUTPUT_TOKENS = 1600
 MAX_IMAGE_PIXELS = 20_000_000
 _ANIMATED_SAMPLE_FRAMES = 3
 _JPEG_QUALITY = 82
+_NAPCAT_QQ_MOUNT = "/app/.config/QQ"
+_QQ_GROUP_IMAGE_EXPIRED = -5503007
+_QQ_IMAGE_ERROR_MAX_BYTES = 2048
 
 _SENSITIVE_FILENAMES = {
     "api_key.txt",
@@ -452,10 +457,16 @@ class VisionSkill:
 
     async def resolve_segment_source(self, api, slot) -> str:
         """按优先级解析图片源：url / path / file 直接源 → get_image → get_file。"""
+        async for src, _ in self._image_sources(api, slot):
+            return src
+        return ""
+
+    async def _image_sources(self, api, slot) -> AsyncIterator[tuple[str, bool]]:
         for key in ("url", "path", "file"):
             src = _normalize_src(str(getattr(slot, key) or ""))
             if src and (key == "url" or is_direct_image_source(src)):
-                return src
+                yield src, False
+                break
 
         call = getattr(api, "call", None)
         tried: set[str] = set()
@@ -470,8 +481,17 @@ class VisionSkill:
                 except Exception:
                     resp = None
                 src = _extract_src_from_resp(resp)
-                if src:
-                    return src
+                if src and not src.removeprefix("file://").startswith(_NAPCAT_QQ_MOUNT + "/"):
+                    yield src, False
+                # 仅接受 get_image 返回的容器缓存路径，消息段不能直接指定该路径。
+                if not isinstance(resp, dict) or resp.get("status") != "ok" or resp.get("retcode") != 0:
+                    continue
+                data = resp.get("data")
+                if isinstance(data, dict):
+                    for key in ("file", "file_path", "path"):
+                        cache = _normalize_src(data.get(key)).removeprefix("file://")
+                        if cache.startswith(_NAPCAT_QQ_MOUNT + "/"):
+                            yield cache, True
 
         get_file = getattr(api, "get_file", None)
         for token in (slot.file_id, slot.file):
@@ -484,8 +504,7 @@ class VisionSkill:
                 resp = None
             src = _extract_src_from_resp(resp)
             if src:
-                return src
-        return ""
+                yield src, False
 
     # ---------- 解析入口 ----------
 
@@ -727,10 +746,31 @@ class VisionSkill:
     # ---------- 下载与预处理 ----------
 
     async def _prepare_image(self, api, slot) -> tuple[str, bytes]:
-        src = await self.resolve_segment_source(api, slot)
-        if not src:
-            raise _VisionDownloadError("no source")
-        return await self._download_and_normalize(src)
+        attempted = set()
+        failure = None
+        refreshed = False
+        async for src, napcat_cache in self._image_sources(api, slot):
+            source = (src, napcat_cache)
+            if source in attempted:
+                continue
+            attempted.add(source)
+            try:
+                return await self._download_and_normalize(src, napcat_cache=napcat_cache)
+            except _VisionDownloadError as exc:
+                if failure is None:
+                    failure = exc
+                if refreshed or not isinstance(exc, _QQGroupImageURLExpired):
+                    continue
+                refreshed = True
+                fresh_url = await _refresh_qq_group_image_url(api, src)
+                if not fresh_url or (fresh_url, False) in attempted:
+                    continue
+                attempted.add((fresh_url, False))
+                try:
+                    return await self._download_and_normalize(fresh_url)
+                except _VisionDownloadError:
+                    pass
+        raise failure or _VisionDownloadError("no source")
 
     async def ocr_image(self, api, slot) -> tuple[str, str]:
         try:
@@ -741,9 +781,16 @@ class VisionSkill:
         text = await asyncio.to_thread(recognize_image_text, image_bytes)
         return text, data_url
 
-    async def _download_and_normalize(self, src: str) -> tuple[str, bytes]:
-        if src.startswith("http://") or src.startswith("https://"):
-            raw = await self._fetch_bytes(src)
+    async def _download_and_normalize(self, src: str, *, napcat_cache: bool = False) -> tuple[str, bytes]:
+        if napcat_cache:
+            raw = await asyncio.to_thread(self._read_napcat_image_cache, src)
+        elif src.startswith(("http://", "https://")):
+            try:
+                raw = await self._fetch_bytes(src)
+            except _VisionError:
+                raise
+            except Exception as exc:
+                raise _VisionDownloadError("image request failed") from exc
         elif src.startswith("file:///"):
             p = Path(src[len("file:///"):])
             raw = self._read_allowed_local_file(p)
@@ -780,6 +827,13 @@ class VisionSkill:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)) as session:
             async with session.get(url, headers=headers, allow_redirects=False) as resp:
                 if resp.status >= 400:
+                    if resp.status == 400 and _qq_group_image_query(url):
+                        try:
+                            body = await resp.content.readexactly(_QQ_IMAGE_ERROR_MAX_BYTES)
+                        except asyncio.IncompleteReadError as exc:
+                            body = exc.partial
+                        if _qq_group_image_expired(body):
+                            raise _QQGroupImageURLExpired("QQ group image URL expired")
                     raise _VisionDownloadError(f"http {resp.status}")
                 content_length = resp.content_length
                 if content_length is not None and int(content_length) > self.max_image_bytes:
@@ -797,30 +851,60 @@ class VisionSkill:
 
     def _fetch_bytes_urllib_sync(self, url: str) -> bytes:
         import urllib.request
+        from urllib.error import HTTPError
 
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*"})
-        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-            data = resp.read(self.max_image_bytes + 1)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                data = resp.read(self.max_image_bytes + 1)
+        except HTTPError as exc:
+            if exc.code == 400 and exc.geturl() == url and _qq_group_image_query(url):
+                with exc:
+                    if _qq_group_image_expired(exc.read(_QQ_IMAGE_ERROR_MAX_BYTES)):
+                        raise _QQGroupImageURLExpired("QQ group image URL expired") from None
+            raise
         if len(data) > self.max_image_bytes:
             raise _PermanentVisionError("image too large")
         return data
 
-    def _read_allowed_local_file(self, path: Path) -> bytes:
-        resolved = Path(path).resolve()
-        if not self._is_allowed_local_path(resolved):
+    def _read_napcat_image_cache(self, src: str) -> bytes:
+        relative = PurePosixPath(src).relative_to(_NAPCAT_QQ_MOUNT)
+        parts = relative.parts
+        if any(part.endswith((".", " ")) or any(c in part for c in "\\:\0") for part in parts):
+            raise _VisionDownloadError("invalid NapCat image cache path")
+
+        temp = PurePosixPath(config.NAPCAT_TEMP_CONTAINER_DIR).relative_to(_NAPCAT_QQ_MOUNT)
+        if relative.is_relative_to(temp):
+            root = Path(config.NAPCAT_TEMP_HOST_DIR).resolve()
+            file_parts = relative.relative_to(temp).parts
+        elif len(parts) > 3 and parts[1:3] in (("nt_data", "Pic"), ("nt_data", "Emoji")):
+            root = (config.NAPCAT_DIR / "qq").resolve().joinpath(*parts[:3])
+            if root.resolve() != root:
+                raise _VisionDownloadError("NapCat image cache root is redirected")
+            file_parts = parts[3:]
+        else:
+            raise _VisionDownloadError("unsupported NapCat image cache path")
+        return self._read_allowed_local_file(root.joinpath(*file_parts), cache_root=root)
+
+    def _read_allowed_local_file(self, path: Path, *, cache_root: Path | None = None) -> bytes:
+        resolved = path.resolve()
+        if not self._is_allowed_local_path(resolved, cache_root=cache_root):
             raise _PermanentVisionError("local path not allowed")
         try:
-            data = resolved.read_bytes()
-        except Exception:
-            raise _VisionDownloadError("local read failed")
-        return data
+            if not resolved.is_file():
+                raise _VisionDownloadError("local image missing")
+            with resolved.open("rb") as image:
+                return image.read(self.max_image_bytes + 1)
+        except OSError as exc:
+            raise _VisionDownloadError("local read failed") from exc
 
-    def _is_allowed_local_path(self, path: Path) -> bool:
+    def _is_allowed_local_path(self, path: Path, *, cache_root: Path | None = None) -> bool:
         low = str(path).lower()
         for sensitive in _SENSITIVE_FILENAMES:
             if sensitive in low:
                 return False
-        for allowed in self._allowed_local_roots():
+        allowed_roots = (cache_root,) if cache_root is not None else self._allowed_local_roots()
+        for allowed in allowed_roots:
             try:
                 if path.is_relative_to(allowed):
                     return True
@@ -908,6 +992,10 @@ class VisionSkill:
         if not self._vision_system_prompt:
             raise _PermanentVisionError("vision prompt unavailable")
         return await self._ask_image(data_url, self._vision_system_prompt, _VISION_MAX_OUTPUT_TOKENS)
+
+    async def inspect_image_json(self, api, slot, prompt: str, *, max_tokens: int) -> Optional[dict]:
+        data_url, _ = await self._prepare_image(api, slot)
+        return await self.ask_image_json(data_url, prompt, max_tokens=max_tokens)
 
     async def ask_image_json(self, data_url: str, prompt: str, *, max_tokens: int) -> Optional[dict]:
         return _parse_vision_json(await self._ask_image(data_url, prompt, max_tokens))
@@ -1010,8 +1098,61 @@ class _VisionDownloadError(_VisionError):
     """可重试错误：网络/超时/上游临时失败。"""
 
 
+class _QQGroupImageURLExpired(_VisionDownloadError):
+    """QQ CDN explicitly rejected the authorization for a group image."""
+
+
 class _PermanentVisionError(_VisionError):
     """永久错误：非法路径/非图片/像素超限等，不再重试。"""
+
+
+def _qq_group_image_query(url: str):
+    try:
+        parts = urlsplit(url)
+        if parts.scheme != "https" or parts.netloc.lower() != "gchat.qpic.cn" or parts.path != "/download" or parts.fragment:
+            return None
+        fields = parse_qs(parts.query, keep_blank_values=True, max_num_fields=16)
+    except ValueError:
+        return None
+    file_ids, keys = fields.get("fileid", []), fields.get("rkey", [])
+    if fields.get("appid") != ["1407"] or len(file_ids) != 1 or not file_ids[0] or len(keys) != 1 or not keys[0]:
+        return None
+    return parts, fields
+
+
+def _qq_group_image_expired(body: bytes) -> bool:
+    try:
+        result = json.loads(body)
+    except (ValueError, UnicodeError):
+        return False
+    return isinstance(result, dict) and result.get("retcode") == _QQ_GROUP_IMAGE_EXPIRED
+
+
+async def _refresh_qq_group_image_url(api, url: str) -> str:
+    image = _qq_group_image_query(url)
+    call = getattr(api, "call", None)
+    if not image or not callable(call):
+        return ""
+    try:
+        async with asyncio.timeout(5):
+            result = await call("get_rkey", {}, timeout=5)
+    except Exception:
+        return ""
+    if not isinstance(result, dict) or result.get("status") != "ok" or result.get("retcode") != 0:
+        return ""
+    records = result.get("data")
+    if not isinstance(records, list):
+        return ""
+    key = next((record.get("rkey") for record in records if isinstance(record, dict) and record.get("type") == "group"), None)
+    if not isinstance(key, str) or not 0 < len(key) <= 512:
+        return ""
+    key = key.lstrip("?&")
+    key = parse_qs(key).get("rkey", [""])[0] if key.startswith("rkey=") else unquote(key)
+    parts, fields = image
+    if not key or fields["rkey"] == [key]:
+        return ""
+    fields["rkey"] = [key]
+    return urlunsplit(parts._replace(query=urlencode(fields, doseq=True)))
 
 
 def _copy_resolution(resolution: VisionResolution, slot_id: str) -> VisionResolution:
@@ -1075,12 +1216,13 @@ def _iter_cq_segments(text: str):
 
 
 def _extract_src_from_resp(resp: Optional[dict]) -> str:
-    if not resp or resp.get("status") != "ok":
+    if not isinstance(resp, dict) or resp.get("status") != "ok":
         return ""
     data = resp.get("data")
     if isinstance(data, str):
         return _normalize_src(data)
-    data = data or {}
+    if not isinstance(data, dict):
+        return ""
     return _normalize_src(
         data.get("url")
         or data.get("download_url")

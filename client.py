@@ -16,10 +16,12 @@ from cooper_bot.core.config import (
     LOG_DIR,
     STATE_DIR,
     PERM_DB_PATH,
+    PRIVATE_CONFIG_DIR,
     AUTO_APPROVE_FRIEND_REQUEST,
     AUTO_APPROVE_FRIEND_REMARK,
     QQ_RECOVERY_GROUP_IDS,
     QQ_RECOVERY_PRIVATE_IDS,
+    MANUSCRIPT_REVIEW_EXTRA_GROUP_IDS,
 )
 from cooper_bot.core.router import build_ctx, get_text
 from cooper_bot.core.onebot import OneBotAPI
@@ -34,6 +36,7 @@ from cooper_bot.modules.ai.search_bridge import start_kimi_search_bridge
 from cooper_bot.modules.calendar.daily_calendar import DailyCalendarService
 from cooper_bot.modules.calendar.editor_duty import EditorDutyService
 from cooper_bot.modules.calendar.group_speech import GroupSpeechService
+from cooper_bot.modules.calendar.manuscript_review import ManuscriptReviewService
 from cooper_bot.modules.calendar.submission import GROUP_ID as SUBMISSION_GROUP_ID, SubmissionService
 from cooper_bot.modules.calendar.topic_reminder import TopicReminderService
 from cooper_bot.modules.history.historysvc import MessageHistoryService
@@ -218,6 +221,43 @@ async def run_forever():
             log.info("投稿线索按排班私聊当值编辑")
 
     search_bridge = None
+    manuscript_reviews = {}
+    review_group_ids = set(MANUSCRIPT_REVIEW_EXTRA_GROUP_IDS)
+    if editor_duty_service is not None and editor_duty_service.group_id == SUBMISSION_GROUP_ID:
+        review_group_ids.add(SUBMISSION_GROUP_ID)
+    if review_group_ids:
+        rules_path = PRIVATE_CONFIG_DIR / "calendar" / "manuscript_review_rules.txt"
+        try:
+            with rules_path.open("rb") as rules_file:
+                rules_bytes = rules_file.read(65537)
+            if len(rules_bytes) > 65536:
+                raise ValueError("rules too large")
+            rules = rules_bytes.decode("utf-8-sig")
+            if not rules.strip():
+                raise ValueError("rules empty")
+            notify_groups = {}
+            notify_path = PRIVATE_CONFIG_DIR / "calendar" / "manuscript_review_notify.json"
+            try:
+                configured = json.loads(notify_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(configured, dict):
+                    raise ValueError("manuscript review notification groups must be an object")
+                notify_groups = configured
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as exc:
+                log.warning(f"审稿提醒配置读取失败 ({type(exc).__name__})")
+            manuscript_reviews = {
+                group_id: ManuscriptReviewService(
+                    log, group_id=group_id, gateway=aisvc.gateway, vision=vision_skill,
+                    rules=rules, history=history_service, notify_users=notify_groups.get(str(group_id), ()),
+                )
+                for group_id in sorted(review_group_ids)
+            }
+            log.info(f"稿件格式审稿已启用（{len(manuscript_reviews)} 个群，直发等待 20 秒，回看 60 秒）")
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            log.warning(f"媒体群稿件规则读取失败 ({type(exc).__name__})")
     context_cleanup = asyncio.create_task(history_service.store.cleanup_loop(log))
     try:
         # Kimi CLI 的 WebSearch 需要一个搜索服务端点；失败只记日志，不影响其他功能。
@@ -236,6 +276,7 @@ async def run_forever():
             speech_service=speech_service,
             topic_reminder_service=topic_reminder_service,
             submission_service=submission_service,
+            manuscript_reviews=manuscript_reviews,
         )
     finally:
         context_cleanup.cancel()
@@ -258,8 +299,10 @@ async def _run_bot_loop(
     speech_service=None,
     topic_reminder_service=None,
     submission_service=None,
+    manuscript_reviews=None,
 ):
     global _POST_SYNC_TASK
+    manuscript_reviews = manuscript_reviews or {}
 
     try:
         kimi_report = await aisvc.load_kimi_capability_cache()
@@ -352,6 +395,8 @@ async def _run_bot_loop(
                     history_service.on_connect()
                 if submission_service is not None:
                     submission_service.on_connect()
+                for review in manuscript_reviews.values():
+                    review.on_connect(connected_at)
                 logsvc = LogService(LOG_DIR, log)
                 dispatch_sem = asyncio.Semaphore(MAX_DISPATCH_CONCURRENCY)
                 conv_locks: Dict[str, asyncio.Lock] = {}
@@ -601,6 +646,8 @@ async def _run_bot_loop(
                                 if type(online) is bool:
                                     if qq_online is False and online:
                                         connected_at = int(time.time())
+                                        for review in manuscript_reviews.values():
+                                            review.on_connect(connected_at)
                                         _schedule_recovery()
                                         if editor_duty_service is not None:
                                             editor_duty_service.request_recovery()
@@ -637,6 +684,10 @@ async def _run_bot_loop(
                                 continue
                             if submission_service is not None and not data.get("_qq_replayed"):
                                 submission_service.observe_event(api, data)
+                            if manuscript_reviews and not data.get("_qq_replayed"):
+                                review = manuscript_reviews.get(positive_id(data.get("group_id")))
+                                if review is not None:
+                                    review.observe_event(api, data)
                             ctx = build_ctx(data, perm=perm)
                             if not ctx:
                                 text = ""
@@ -672,6 +723,8 @@ async def _run_bot_loop(
                         await asyncio.gather(recovery_task, return_exceptions=True)
                     if submission_service is not None:
                         await submission_service.close()
+                    for review in manuscript_reviews.values():
+                        await review.close()
                     if topic_reminder_task is not None:
                         topic_reminder_task.cancel()
                         await asyncio.gather(topic_reminder_task, return_exceptions=True)

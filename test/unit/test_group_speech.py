@@ -80,15 +80,47 @@ async def test_report_zero_members_threshold_and_end_exclusion(service):
     rows += [event(80, end, 20), event(81, end - WEEK - 400, 20)]
     mock = api([rows])
     await service.check_once(mock, now)
-    text = mock.send_group_msg.await_args.args[1]
-    assert mock.send_group_msg.await_args.args[0] == GROUP_ID
+    low_call, ranking_call = mock.send_group_msg.await_args_list
+    text = low_call.args[1]
+    assert low_call.args[0] == ranking_call.args[0] == GROUP_ID
     mock.send_private_msg.assert_not_awaited()
     assert "乙（20）：0 条" in text
     assert "甲（10）" not in text
     assert "本周消息共 50 条" in text
     assert "不足50条 1 人" in text
-    await service.check_once(api([rows]), now + timedelta(minutes=1))
-    assert mock.send_group_msg.await_count == 1
+    ranking_lines = ranking_call.args[1].splitlines()
+    assert ranking_lines[0] == "本周发言数前十"
+    assert ranking_lines[1] == text.splitlines()[1]
+    assert ranking_lines[2:] == ["1. 甲（10）：50 条"]
+    next_check = api([rows])
+    await service.check_once(next_check, now + timedelta(minutes=1))
+    next_check.send_group_msg.assert_not_awaited()
+
+
+async def test_top_ten_order_and_pending_ranking_resumes(service):
+    now = datetime(2026, 11, 1, 22, tzinfo=TZ)
+    end = int(now.timestamp())
+    member_counts = {uid: 61 - uid for uid in range(10, 22)}
+    member_counts[20] = member_counts[19]
+    members = [{"user_id": uid, "card": f"成员{uid}"} for uid in reversed(member_counts)]
+    counts = {**member_counts, 99: 70}
+    await service._insert([(f"{uid}:{i}", uid, end - 1)
+                           for uid, count in counts.items() for i in range(count)])
+    mock = api([[]], members=members)
+    mock.send_group_msg.side_effect = [ok({"message_id": 1}), None]
+    await service.check_once(mock, now)
+    low_call, ranking_call = mock.send_group_msg.await_args_list
+    assert "不足50条名单" in low_call.args[1]
+    ranking = ranking_call.args[1]
+    assert ranking.splitlines()[2:] == [f"{rank}. 成员{uid}（{uid}）：{member_counts[uid]} 条"
+                                       for rank, uid in enumerate(range(10, 20), 1)]
+
+    restarted = GroupSpeechService(service.log, db_path=service.db_path)
+    retry = api([[]])
+    await restarted.check_once(retry, now + timedelta(minutes=1), force_sync=True)
+    retry.send_group_msg.assert_awaited_once_with(GROUP_ID, ranking)
+    retry.get_group_member_list.assert_not_awaited()
+    assert await service._db(lambda c: c.execute("SELECT value FROM meta WHERE key='next_end'").fetchone()[0]) == end + WEEK
 
 
 async def test_failed_history_never_sends_or_advances_coverage(service):
@@ -144,4 +176,7 @@ async def test_long_roster_split_and_cq_escape(service):
     assert mock.send_group_msg.await_count > 1
     texts = [call.args[1] for call in mock.send_group_msg.await_args_list]
     assert all(len(text) < 2450 and "[CQ:" not in text for text in texts)
+    assert texts[-1].startswith("本周发言数前十\n")
+    assert "本周暂无发言记录" in texts[-1]
+    assert all("不足50条名单" in text for text in texts[:-1])
     assert sum(text.count("：0 条") for text in texts) == 149

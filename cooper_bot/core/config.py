@@ -142,6 +142,9 @@ IDLE_SPLIT_SECONDS = _get_env_int("IDLE_SPLIT_SECONDS", 1800, 1, 86400)
 CHAT_CONTEXT_RETENTION_SECONDS = _get_env_int("CHAT_CONTEXT_RETENTION_SECONDS", 259200, 1, 259200)
 QQ_RECOVERY_GROUP_IDS = _get_env("QQ_RECOVERY_GROUP_IDS")
 QQ_RECOVERY_PRIVATE_IDS = _get_env("QQ_RECOVERY_PRIVATE_IDS")
+MANUSCRIPT_REVIEW_EXTRA_GROUP_IDS = frozenset(
+    group_id for group_id in _parse_int_set(_get_env("MANUSCRIPT_REVIEW_EXTRA_GROUP_IDS")) if group_id > 0
+)
 
 # 权限等级：0游客 1临时 2好友 3管理员
 # 管理员 QQ 号（/whoami 里显示的 user_id）

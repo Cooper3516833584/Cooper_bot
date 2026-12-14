@@ -98,6 +98,17 @@ async def test_retired_editor_is_excluded_by_id_even_after_card_change(service, 
     api.send_group_msg.assert_awaited_once_with(GROUP_ID, f"未检测到{title}，请[CQ:at,qq=45]注意值班")
 
 
+async def test_editor_override_applies_only_to_configured_date(service, api):
+    config = service._config()
+    config["editor_overrides"] = {DAY.isoformat(): "44"}
+    service.config_path.write_text(json.dumps(config), encoding="utf-8")
+    service._day(DAY)["morning_editor"] = {"user_id": 43}
+
+    for slot in (None, "morning", "evening"):
+        assert await service.editors_on_duty(api, DAY, slot=slot) == {44}
+    assert await service.editors_on_duty(api, date(2026, 10, 27)) == {43}
+
+
 async def test_both_absent_mentions_only_matching_editor_and_deduplicates(service, api):
     service._published = AsyncMock(return_value=False)
     now = datetime(2026, 10, 20, 9, 0, tzinfo=_TZ)

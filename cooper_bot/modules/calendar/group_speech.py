@@ -131,18 +131,23 @@ class GroupSpeechService:
             name = str(member.get("card") or member.get("nickname") or uid)
             name = " ".join(name.split()).replace("[", "［").replace("]", "］")[:80]
             roster[uid] = name
-        low = sorted((counts.get(uid, 0), uid, name) for uid, name in roster.items() if counts.get(uid, 0) < 50)
+        member_counts = [(counts.get(uid, 0), uid, name) for uid, name in roster.items()]
+        low = sorted(entry for entry in member_counts if entry[0] < 50)
+        top = sorted((entry for entry in member_counts if entry[0] > 0),
+                     key=lambda entry: (-entry[0], entry[1]))[:10]
         start_text = datetime.fromtimestamp(end - WEEK, TZ).strftime("%Y-%m-%d %H:%M")
         end_text = datetime.fromtimestamp(end, TZ).strftime("%Y-%m-%d %H:%M")
-        header = (f"群 {GROUP_ID} 每周发言统计\n{start_text} 至 {end_text}（北京时间，不含结束时刻）\n"
+        period = f"{start_text} 至 {end_text}（北京时间，不含结束时刻）"
+        header = (f"群 {GROUP_ID} 每周发言统计\n{period}\n"
                   f"本周消息共 {sum(counts.values())} 条；当前群成员 {len(roster)} 人；不足50条 {len(low)} 人。\n"
                   "不足50条名单（含零发言成员）：\n")
         floor = await self._db(lambda c: c.execute("SELECT value FROM meta WHERE key='history_floor'").fetchone())
+        history_note = ""
         if floor and end - WEEK < floor[0] < end:
             earliest = datetime.fromtimestamp(floor[0], TZ).strftime("%Y-%m-%d %H:%M")
-            header = f"注意：首次可读历史始于 {earliest}，本期此前数据不可补回。\n" + header
+            history_note = f"注意：首次可读历史始于 {earliest}，本期此前数据不可补回。\n"
         chunks = []
-        text = header
+        text = history_note + header
         for count, uid, name in low:
             line = f"{name}（{uid}）：{count} 条\n"
             if len(text) + len(line) > 2400:
@@ -151,6 +156,10 @@ class GroupSpeechService:
             text += line
         chunks.append(text if low else text + "无")
         chunks = [f"[{i}/{len(chunks)}] {chunk}" for i, chunk in enumerate(chunks, 1)]
+        ranking_rows = [f"{rank}. {name}（{uid}）：{count} 条"
+                        for rank, (count, uid, name) in enumerate(top, 1)]
+        ranking = "\n".join(ranking_rows) or "本周暂无发言记录。"
+        chunks.append(f"本周发言数前十\n{period}\n{history_note}{ranking}")
         await self._db(lambda c: c.execute("INSERT OR IGNORE INTO reports VALUES(?,?)", (end, json.dumps(chunks, ensure_ascii=False))))
         return chunks
 

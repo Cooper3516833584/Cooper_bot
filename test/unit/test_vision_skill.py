@@ -8,15 +8,20 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
+from unittest.mock import AsyncMock, Mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from PIL import Image
 
+from cooper_bot.core import config
 from cooper_bot.modules.vision.vision_skill import (
     VisionResolution,
     VisionSkill,
     VisionSlot,
     VisualSegment,
+    _QQGroupImageURLExpired,
+    _VisionDownloadError,
     build_source_key,
 )
 
@@ -133,6 +138,157 @@ async def test_ocr_and_json_review_use_same_prepared_image(monkeypatch) -> None:
     assert text_part["text"] == "群聊上下文" and image_part["image_url"]["url"] == data_url
 
 
+def _mock_image_http(monkeypatch, error_code, png=None):
+    from cooper_bot.modules.vision import vision_skill
+
+    body = json.dumps({"retcode": error_code, "retmsg": "url has expired"}).encode()
+    error = AsyncMock()
+    error.__aenter__.return_value = error
+    error.status = 400
+    error.content = SimpleNamespace(
+        readexactly=AsyncMock(side_effect=asyncio.IncompleteReadError(body, 2048)),
+    )
+    session = AsyncMock()
+    session.__aenter__.return_value = session
+    responses = [error]
+    if png is not None:
+        async def chunks(_size):
+            yield png
+
+        ok = AsyncMock()
+        ok.__aenter__.return_value = ok
+        ok.status = 200
+        ok.content_length = len(png)
+        ok.content = SimpleNamespace(iter_chunked=chunks)
+        responses.append(ok)
+    session.get = Mock(side_effect=responses)
+    monkeypatch.setattr(
+        vision_skill, "aiohttp",
+        SimpleNamespace(ClientSession=Mock(return_value=session), ClientTimeout=Mock()),
+    )
+    return session.get
+
+
+def _rkey_response(group_key):
+    return {"status": "ok", "retcode": 0, "data": [
+        {"type": "private", "rkey": "private-key"},
+        {"type": "group", "rkey": group_key},
+    ]}
+
+
+async def test_manuscript_image_retries_qq_expiry_with_current_group_key(monkeypatch):
+    source = "https://gchat.qpic.cn/download?appid=1407&fileid=file%2Bid&spec=0&rkey=expired"
+    get = _mock_image_http(monkeypatch, -5503007, _fake_png_bytes())
+    svc = _make_skill(content='{"observation":"测试图片"}')
+    svc._downloader = None
+    api = SimpleNamespace(call=AsyncMock(return_value=_rkey_response("&rkey=current%2Bkey")))
+
+    seen = await svc.inspect_image_json(api, _image_slot("15:1", url=source, file="qq-token"), "检查图片", max_tokens=450)
+
+    assert seen == {"observation": "测试图片"}
+    api.call.assert_awaited_once_with("get_rkey", {}, timeout=5)
+    assert get.call_args_list[0].args == (source,)
+    refreshed = urlsplit(get.call_args_list[1].args[0])
+    assert refreshed.hostname == "gchat.qpic.cn" and refreshed.path == "/download"
+    assert parse_qs(refreshed.query) == {
+        "appid": ["1407"], "fileid": ["file+id"], "spec": ["0"], "rkey": ["current+key"],
+    }
+
+
+@pytest.mark.parametrize("host, error_code", [
+    ("gchat.qpic.cn", -1),
+    ("gchat.qpic.cn@untrusted.invalid", -5503007),
+])
+async def test_other_download_errors_do_not_request_group_key(monkeypatch, host, error_code):
+    get = _mock_image_http(monkeypatch, error_code)
+    svc = _make_skill()
+    svc._downloader = None
+    api = SimpleNamespace(call=AsyncMock())
+    source = f"https://{host}/download?appid=1407&fileid=file&rkey=expired"
+
+    with pytest.raises(_VisionDownloadError, match="http 400"):
+        await svc._prepare_image(api, _image_slot("15:1", url=source))
+
+    get.assert_called_once()
+    api.call.assert_not_awaited()
+
+
+async def test_cdn_expiry_keeps_existing_fallback_after_one_key_refresh():
+    source = "https://gchat.qpic.cn/download?appid=1407&fileid=file&rkey=expired"
+    fallback = "https://example.invalid/cache.png"
+    download = Mock(side_effect=[
+        _QQGroupImageURLExpired("expired"),
+        _QQGroupImageURLExpired("still expired"),
+        _fake_png_bytes(),
+    ])
+    svc = _make_skill(downloader=download)
+    api = SimpleNamespace(call=AsyncMock(side_effect=[
+        _rkey_response("current"),
+        {"status": "ok", "retcode": 0, "data": {"url": fallback}},
+    ]))
+
+    _, data = await svc._prepare_image(api, _image_slot("15:1", url=source, file="qq-token"))
+
+    assert data
+    assert [call.args[0] for call in api.call.await_args_list] == ["get_rkey", "get_image"]
+    assert download.call_args_list[-1].args == (fallback,)
+
+
+@pytest.mark.parametrize("cache_type", ["Pic", "Emoji", "temp"])
+async def test_expired_qq_image_uses_napcat_cache_for_ocr(monkeypatch, tmp_path, cache_type) -> None:
+    from cooper_bot.modules.vision import signin_ocr
+
+    monkeypatch.setattr(config, "NAPCAT_DIR", tmp_path)
+    monkeypatch.setattr(config, "NAPCAT_TEMP_HOST_DIR", tmp_path / "napcat-temp")
+    if cache_type == "temp":
+        container_path = config.NAPCAT_TEMP_CONTAINER_DIR + "/image.png"
+        cache_file = config.NAPCAT_TEMP_HOST_DIR / "image.png"
+    else:
+        relative = f"account/nt_data/{cache_type}/2026-12/Ori/image.png"
+        container_path = "/app/.config/QQ/" + relative
+        cache_file = tmp_path / "qq" / relative
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_bytes(_fake_png_bytes())
+    url = "https://gchat.qpic.cn/download?sample=expired"
+    download = Mock(side_effect=_VisionDownloadError("http 400"))
+    svc = _make_skill(downloader=download)
+    api = SimpleNamespace(call=AsyncMock(return_value={
+        "status": "ok", "retcode": 0, "data": {"url": url, "file": container_path},
+    }))
+    scan = Mock(return_value="图书馆通知")
+    monkeypatch.setattr(signin_ocr, "recognize_image_text", scan)
+
+    text, data_url = await svc.ocr_image(api, _image_slot("1:1", url=url, file="file-token"))
+
+    assert text == "图书馆通知"
+    scan.assert_called_once_with(base64.b64decode(data_url.split(",", 1)[1]))
+    download.assert_called_once_with(url)
+    api.call.assert_awaited_once_with("get_image", {"file": "file-token"}, timeout=max(15.0, svc.timeout_seconds))
+
+
+@pytest.mark.parametrize("relative", [
+    "account/nt_data/Pic/absent.png",
+    "account/nt_data/other/image.png",
+    "account/nt_data/Pic/../other/image.png",
+])
+async def test_missing_or_out_of_scope_napcat_cache_is_not_read(monkeypatch, tmp_path, relative) -> None:
+    monkeypatch.setattr(config, "NAPCAT_DIR", tmp_path)
+    outside = tmp_path / "qq/account/nt_data/other/image.png"
+    outside.parent.mkdir(parents=True)
+    outside.write_bytes(_fake_png_bytes())
+    (outside.parent.parent / "Pic").mkdir()
+    url = "https://gchat.qpic.cn/download?sample=expired"
+    svc = _make_skill(downloader=Mock(side_effect=_VisionDownloadError("http 400")))
+    api = SimpleNamespace(call=AsyncMock(return_value={
+        "status": "ok", "retcode": 0, "data": {"url": url, "file": "/app/.config/QQ/" + relative},
+    }))
+
+    [result] = await svc.resolve_slots(api, [_image_slot("1:1", url=url, file="file-token")])
+
+    assert result.status == "retryable_error"
+    assert not svc._client.chat.completions.calls
+
+
 # ============ 段提取 ============
 
 
@@ -221,13 +377,15 @@ async def test_resolve_image_ready() -> None:
     client = _FakeClient()
     svc = _make_skill(content=client.chat.completions._content)
     svc._client = client
-    slot = _image_slot("A:1", url="https://a/1.png")
-    resolutions = await svc.resolve_slots(_FakeAPI(), [slot])
+    slot = _image_slot("A:1", url="https://a/1.png", file="file-token")
+    api = _FakeAPI()
+    resolutions = await svc.resolve_slots(api, [slot])
     assert len(resolutions) == 1
     assert resolutions[0].slot_id == "A:1"
     assert resolutions[0].status == "ready"
     assert "一只猫" in resolutions[0].description
     assert client.chat.completions.calls[0]["max_tokens"] == 1600
+    assert not api.calls
 
 
 @pytest.mark.asyncio
