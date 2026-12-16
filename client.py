@@ -40,6 +40,7 @@ from cooper_bot.modules.calendar.editorial_replica import create_replica
 from cooper_bot.modules.calendar.group_speech import GroupSpeechService
 from cooper_bot.modules.calendar.manuscript_review import ManuscriptReviewService
 from cooper_bot.modules.calendar.submission import GROUP_ID as SUBMISSION_GROUP_ID, SubmissionService
+from cooper_bot.modules.calendar.submission_labels import SubmissionLabelService
 from cooper_bot.modules.calendar.topic_reminder import TopicReminderService
 from cooper_bot.modules.history.historysvc import MessageHistoryService
 from cooper_bot.modules.history.event_recovery import delivery_key, mark_replay
@@ -188,6 +189,7 @@ async def run_forever():
         log.warning(f"检测到已有其他 bot 实例在运行，当前进程退出。lock={_lock_path_text()}")
         return
 
+    log.enable_vision_failure_log(LOG_DIR / "vision_failures.log")
     log.info(f"Bot 启动：pid={os.getpid()} lock={_lock_path_text()}")
     filesvc = FileService(log)
     filesvc.ensure_dirs()
@@ -206,12 +208,16 @@ async def run_forever():
     history_service = MessageHistoryService(state_path=STATE_DIR / "context_history_state.json",
                                             store=RecoveryStore(STATE_DIR / "qq_recovery.sqlite3"))
     aisvc.message_history = history_service
+    submission_labels = SubmissionLabelService(log)
     try:
         editor_duty_service = EditorDutyService(log)
     except Exception as e:
         editor_duty_service = None
         log.warning(f"编辑值班提醒初始化失败: {type(e).__name__}")
     media_group_id = editor_duty_service.group_id if editor_duty_service is not None else 0
+    if media_group_id == submission_labels.group_id:
+        media_group_id = 0
+        editor_duty_service = None
     speech_service = None
     submission_service = None
     topic_state = f"{media_group_id}.json" if media_group_id and media_group_id != SUBMISSION_GROUP_ID else "state.json"
@@ -219,7 +225,8 @@ async def run_forever():
     if media_group_id:
         speech_service = GroupSpeechService(log, group_id=media_group_id, history_service=history_service)
         submission_service = SubmissionService(log, editor_duty=editor_duty_service, history=history_service,
-                                               gateway=aisvc.gateway, vision=vision_skill, group_id=media_group_id)
+                                               gateway=aisvc.gateway, vision=vision_skill, group_id=media_group_id,
+                                               submission_labels=submission_labels)
         log.info("媒体群功能已启用")
         if submission_service.mode == "admin":
             log.info(f"投稿线索管理员测试模式，接收人数={len(submission_service.admins)}")
@@ -227,11 +234,11 @@ async def run_forever():
             log.info("投稿线索按排班私聊当值编辑")
 
     editorial_replicas = []
-    for group_id in sorted(EDITORIAL_WORKFLOW_EXTRA_GROUP_IDS - {media_group_id}):
+    for group_id in sorted(EDITORIAL_WORKFLOW_EXTRA_GROUP_IDS - {media_group_id, submission_labels.group_id}):
         try:
             editorial_replicas.append(create_replica(
                 log, group_id, history=history_service, gateway=aisvc.gateway, vision=vision_skill,
-                roster_group_id=media_group_id or group_id,
+                roster_group_id=media_group_id or group_id, submission_labels=submission_labels,
             ))
         except (OSError, ValueError) as exc:
             log.warning(f"额外群媒体功能初始化失败：群 {group_id} ({type(exc).__name__})")
@@ -240,7 +247,7 @@ async def run_forever():
 
     search_bridge = None
     manuscript_reviews = {}
-    review_group_ids = set(MANUSCRIPT_REVIEW_EXTRA_GROUP_IDS)
+    review_group_ids = set(MANUSCRIPT_REVIEW_EXTRA_GROUP_IDS) - {submission_labels.group_id}
     review_group_ids.update(replica.group_id for replica in editorial_replicas)
     if media_group_id:
         review_group_ids.add(media_group_id)
@@ -295,6 +302,7 @@ async def run_forever():
             speech_service=speech_service,
             topic_reminder_service=topic_reminder_service,
             submission_service=submission_service,
+            submission_labels=submission_labels,
             manuscript_reviews=manuscript_reviews,
             editorial_replicas=editorial_replicas,
         )
@@ -319,10 +327,12 @@ async def _run_bot_loop(
     speech_service=None,
     topic_reminder_service=None,
     submission_service=None,
+    submission_labels=None,
     manuscript_reviews=None,
     editorial_replicas=(),
 ):
     global _POST_SYNC_TASK
+    label_group_id = submission_labels.group_id if submission_labels is not None else None
     manuscript_reviews = manuscript_reviews or {}
     speech_groups = {replica.group_id: replica.speech for replica in editorial_replicas}
     duty_groups = {replica.group_id: replica.editor_duty for replica in editorial_replicas}
@@ -395,7 +405,7 @@ async def _run_bot_loop(
     history_service = getattr(aisvc, "message_history", None)
     recovery_store = getattr(history_service, "store", None)
     pending_handin = PendingHandin(state, handin, recovery_store, _STATE_TTL_PENDING_HANDIN_SECONDS) if recovery_store is not None else None
-    recovery_groups = configured_ids(QQ_RECOVERY_GROUP_IDS)
+    recovery_groups = [group for group in configured_ids(QQ_RECOVERY_GROUP_IDS) if group != label_group_id]
     recovery_peers = configured_ids(QQ_RECOVERY_PRIVATE_IDS)
     bot_id = None
     while True:
@@ -413,6 +423,8 @@ async def _run_bot_loop(
                 qq_online = None
 
                 async def _on_send_confirmed(*, scene, target_id, message, message_id):
+                    if label_group_id and scene == "group" and target_id == label_group_id:
+                        return
                     observer = getattr(aisvc, "observe_send_ack", None)
                     if callable(observer):
                         observer(scene=scene, target_id=target_id, message=message, message_id=message_id)
@@ -423,7 +435,7 @@ async def _run_bot_loop(
                         await history_service.observe_context(event, confirmed_send=True)
 
                 api = OneBotAPI(ws, log, http_base=HTTP_BASE, http_token=HTTP_TOKEN,
-                                on_send_confirmed=_on_send_confirmed if recovery_store is not None else
+                                on_send_confirmed=_on_send_confirmed if recovery_store is not None or label_group_id else
                                 getattr(aisvc, "observe_send_ack", None))
                 if history_service is not None:
                     history_service.on_connect()
@@ -687,13 +699,19 @@ async def _run_bot_loop(
                                 log.warning("忽略当前连接中机器人账号不匹配的 QQ 事件")
                                 continue
                             bot_id = event_bot or bot_id
+                            group_id = positive_id(data.get("group_id"))
+                            if label_group_id and group_id == label_group_id:
+                                if data.get("post_type") == "message" and data.get("message_type") == "group":
+                                    task = asyncio.create_task(submission_labels.observe_event(api, data))
+                                    inflight.add(task)
+                                    task.add_done_callback(inflight.discard)
+                                continue
                             context_visible = True
                             if recovery_store is not None:
                                 try:
                                     context_visible = await history_service.observe_context(data)
                                 except Exception as exc:
                                     log.warning(f"QQ 上下文落盘失败: {type(exc).__name__}")
-                            group_id = positive_id(data.get("group_id"))
                             if (speech := speech_groups.get(group_id)) is not None:
                                 speech_observation = asyncio.create_task(_observe_speech(speech, data))
                                 inflight.add(speech_observation)

@@ -1,4 +1,5 @@
 import logging
+from logging.handlers import RotatingFileHandler
 import colorlog
 from zoneinfo import ZoneInfo
 from datetime import datetime
@@ -31,6 +32,22 @@ class Logger:
             self.logger.addHandler(handler)
 
         self.logger.propagate = False
+
+    def enable_vision_failure_log(self, path):
+        name = "vision-failures"
+        if any(handler.name == name for handler in self.logger.handlers):
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(path, maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
+        except OSError as error:
+            self.warning(f"识图日志无法写入文件（{type(error).__name__}）")
+            return
+        handler.name = name
+        handler.setLevel(logging.WARNING)
+        handler.addFilter(lambda record: record.getMessage().startswith("识图失败"))
+        handler.setFormatter(TZFormatter("[%(asctime)s Shanghai][%(levelname)s] %(message)s", no_color=True))
+        self.logger.addHandler(handler)
 
     def info(self, message): self.logger.info(message)
     def debug(self, message): self.logger.debug(message)

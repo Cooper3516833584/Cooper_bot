@@ -11,7 +11,7 @@ from cooper_bot.modules.ai.message_context import (
     extract_reply_message_id, is_self_message, message_id, message_segments,
     positive_id, request_message_id,
 )
-from cooper_bot.modules.vision.vision_skill import VisionSlot
+from cooper_bot.modules.vision.vision_skill import VisionSlot, vision_failure_reason
 
 
 _TAG = re.compile(r"[#＃](?:[^#＃\r\n]{0,80})[#＃]")
@@ -44,6 +44,7 @@ title_gap 是程序测得的标题与后续文字的关系：same_line 同行、
 next_line 不算缺换行。仅在确认为采用多段空行排版的长稿时才可报告 title_blankline，短正文留空行最多是建议。
 没有外部来源证据时，不得因署名缺“综合”或缺外部来源而报错。发布、举办、拟安排本身不是转载证据。
 source_missing 只用于明确综合、转载或另附可确认信源的稿件，必须提供 source_ref（证据所在段 id）和 source_quote（能证明有外部来源的逐字短原文）。
+署名已经写了“综合”但只接通知类别或服务事项时，按规则用 text 报告“来源标注不具体”，引用署名中的对应原文。即使实际发布方不明，也能据原署名判断该格式问题。
 source=outer 是转发外层，source=forward 是内部节点，source=direct 是群内本次触发及补充。
 source=prior 是触发前同一编辑的上文，仅将属于本次稿件的正文和配图计入审查。
 回复引用、来源链接、参考截图、拟发评论、编辑说明、独立触发符可以排除出发布正文。
@@ -372,7 +373,7 @@ class ManuscriptReviewService:
         )
         return json.loads(raw)
 
-    async def _inspect(self, api, ref, data):
+    async def _inspect(self, api, ref, data, *, mid):
         slot = VisionSlot(
             slot_id=ref, index=1, segment_type="image",
             url=str(data.get("url") or data.get("download_url") or data.get("file_url") or ""),
@@ -381,17 +382,22 @@ class ManuscriptReviewService:
             path=str(data.get("path") or data.get("file_path") or ""),
         )
         try:
-            async with asyncio.timeout(36):
-                item = await self.vision.inspect_image_json(api, slot, _IMAGE_PROMPT, max_tokens=450)
-            return ref, _plain(item.get("observation"), 700) if isinstance(item, dict) else ""
-        except Exception:
-            return ref, ""
+            item = await self.vision.inspect_image_json(api, slot, _IMAGE_PROMPT, max_tokens=450)
+        except Exception as error:
+            reason = vision_failure_reason(error)
+        else:
+            observation = _plain(item.get("observation"), 700) if isinstance(item, dict) else ""
+            if observation:
+                return ref, observation
+            reason = "视觉模型未返回有效的图片观察结果" if isinstance(item, dict) else "视觉模型未返回 JSON 对象"
+        self.log.warning(f"识图失败（媒体审稿，消息 {mid}，配图 {ref}）：{reason}")
+        return ref, ""
 
     async def _review(self, api, anchor, *, segments=None, window=None) -> None:
         mid = request_message_id(anchor)
         confirmed = False
         reaction_attempted = False
-        completed = False
+        format_passed = False
         try:
             try:
                 async with asyncio.timeout(130), self._workers:
@@ -428,8 +434,7 @@ class ManuscriptReviewService:
                     if mid is not None:
                         reaction_attempted = True
                         await self._change_reaction(api, mid, enabled=True)
-                    reply = await self._review_format(api, material, payload)
-                    completed = bool(reply)
+                    reply, format_passed = await self._review_format(api, material, payload, mid=mid)
             except Exception as error:
                 self.log.warning(f"媒体审稿未完成 ({type(error).__name__})")
                 if not confirmed:
@@ -443,17 +448,21 @@ class ManuscriptReviewService:
         finally:
             if reaction_attempted:
                 await self._change_reaction(api, mid, enabled=False)
-        if sent and completed and self.notify_users:
+        if sent and format_passed and self.notify_users:
             await self._notify_editors(api)
 
-    async def _review_format(self, api, material, payload) -> str:
+    async def _review_format(self, api, material, payload, *, mid) -> tuple[str, bool]:
         files = [(f"{part.ref}.{i}", data) for part in material.parts for i, data in enumerate(part.images, 1)]
         images = {}
         if self.vision.ready and files:
             images = dict(await asyncio.gather(*(
-                self._inspect(api, ref, data) for ref, data in files[:_MAX_IMAGES]
+                self._inspect(api, ref, data, mid=mid) for ref, data in files[:_MAX_IMAGES]
             )))
             images = {ref: observation for ref, observation in images.items() if observation}
+            if len(files) > _MAX_IMAGES:
+                self.log.warning(f"识图失败（媒体审稿，消息 {mid}）：配图超过单次检查上限，最多 {_MAX_IMAGES} 张，共 {len(files)} 张")
+        elif files:
+            self.log.warning(f"识图失败（媒体审稿，消息 {mid}）：视觉服务未就绪，跳过 {len(files)} 张配图")
         for part, row in zip(material.parts, payload["parts"], strict=True):
             row["lines"] = re.split(r"\r\n|\r|\n", row.pop("text"))
             row["title_gap"] = _title_gap(part.text)
@@ -505,18 +514,21 @@ def _acknowledged(response) -> bool:
     return isinstance(response, dict) and response.get("status") == "ok" and response.get("retcode") == 0
 
 
-def _render(result, material, images, unchecked: int, *, can_check_media: bool) -> str:
+def _render(result, material, images, unchecked: int, *, can_check_media: bool) -> tuple[str, bool]:
     drafts = result.get("drafts") if isinstance(result, dict) else None
     if not isinstance(drafts, list):
         raise ValueError("稿件审查返回格式错误")
     texts = {part.ref: part.text for part in material.parts}
     locations = set(texts) | set(images)
     output = []
+    format_passed = 0 < len(drafts) <= 8 and material.complete and unchecked == 0
     for number, draft in enumerate(drafts[:8], 1):
         if not isinstance(draft, dict) or not isinstance(draft.get("issues"), list) or not isinstance(draft.get("suggestions"), list):
             raise ValueError("稿件审查返回格式错误")
         if len(drafts) > 1:
             output.append(f"稿件 {number}")
+        if draft["issues"]:
+            format_passed = False
         lines = []
         for item in draft["issues"][:8]:
             if not isinstance(item, dict):
@@ -577,4 +589,4 @@ def _render(result, material, images, unchecked: int, *, can_check_media: bool) 
     reply = "\n".join(output)
     if len(reply) > 3300:
         reply = reply[:3300].rsplit("\n", 1)[0] + "\n其余结果超出单条消息长度，请分开提审。"
-    return reply
+    return reply, format_passed

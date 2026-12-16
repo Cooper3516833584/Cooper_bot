@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from cooper_bot.modules.calendar.manuscript_review import ManuscriptReviewService
+from cooper_bot.modules.vision import vision_skill
 
 
 def segment(kind, **data):
@@ -155,8 +156,10 @@ async def test_partial_forward_and_image_error_keep_grounded_text_result():
         {"location": "1", "quote": "＃快讯＃", "kind": "text", "problem": "全角井号", "fix": "改为半角"},
     ))
     service, api, vision = setup(gateway)
+    warnings = []
+    service.log.warning = warnings.append
     api.call.return_value = {"status": "failed", "retcode": 1200}
-    vision.inspect_image_json.side_effect = OSError
+    vision.inspect_image_json.side_effect = OSError("https://a/1.png?token=secret")
     service.observe_event(api, event(1, segment("forward", id="unreadable", content=[
         {"message": [segment("text", text="＃快讯＃ 正文。"), segment("image", file="bad")]},
         {"message": [segment("forward", id="missing")]},
@@ -166,6 +169,82 @@ async def test_partial_forward_and_image_error_keep_grounded_text_result():
     assert "全角井号" in reply
     assert "假造的证据" not in reply and "补图" not in reply
     assert "接收内容不完整" in reply and "1 张图片未能" in reply
+    assert any("消息 1，配图 1.1" in entry and "OSError" in entry for entry in warnings)
+    assert all("token=secret" not in entry for entry in warnings)
+
+
+@pytest.mark.parametrize("semaphore_name", ["_image_preparation_slots", "_semaphore"])
+async def test_image_queue_wait_does_not_use_stage_timeout(monkeypatch, semaphore_name):
+    service, api, _ = setup(Gateway(review_response()))
+    vision = vision_skill.VisionSkill(service.log)
+    service.vision = vision
+    vision._prepare_image = AsyncMock(return_value=("image", b"image"))
+    vision._request_image = AsyncMock(return_value='{"observation":"配图清晰"}')
+    semaphore = asyncio.Semaphore(1)
+    monkeypatch.setattr(vision, semaphore_name, semaphore)
+    monkeypatch.setattr(vision_skill, "_INSPECTION_STAGE_TIMEOUT", 0.01)
+
+    async with semaphore:
+        check = asyncio.create_task(service._inspect(api, "3.1", {}, mid=1))
+        await asyncio.sleep(0.03)
+        assert not check.done()
+        vision._request_image.assert_not_awaited()
+
+    assert await asyncio.wait_for(check, timeout=1) == ("3.1", "配图清晰")
+    assert not semaphore.locked()
+
+
+@pytest.mark.parametrize(("blocked", "reason"), [
+    ("_image_preparation_slots", "取图排队超时"),
+    ("_semaphore", "模型请求排队超时"),
+    ("_prepare_image", "取图超时"),
+    ("_request_image", "模型请求超时"),
+])
+async def test_image_timeout_logs_which_stage_failed(monkeypatch, blocked, reason):
+    service, api, _ = setup(Gateway(review_response()))
+    warnings = []
+    service.log.warning = warnings.append
+    vision = vision_skill.VisionSkill(service.log)
+    service.vision = vision
+    vision._prepare_image = AsyncMock(return_value=("image", b"image"))
+    vision._request_image = AsyncMock(return_value='{"observation":"配图清晰"}')
+    vision._image_preparation_slots = asyncio.Semaphore(1)
+    vision._semaphore = asyncio.Semaphore(1)
+
+    if blocked in {"_image_preparation_slots", "_semaphore"}:
+        monkeypatch.setattr(vision_skill, "_INSPECTION_QUEUE_TIMEOUT", 0)
+        async with getattr(vision, blocked):
+            assert await service._inspect(api, "3.1", {}, mid=1) == ("3.1", "")
+    else:
+        async def stall(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(vision_skill, "_INSPECTION_STAGE_TIMEOUT", 0)
+        getattr(vision, blocked).side_effect = stall
+        assert await service._inspect(api, "3.1", {}, mid=1) == ("3.1", "")
+
+    assert warnings == [f"识图失败（媒体审稿，消息 1，配图 3.1）：{reason}（TimeoutError）"]
+    assert not vision._image_preparation_slots.locked() and not vision._semaphore.locked()
+
+
+async def test_image_timeout_logs_wrapped_download_and_sdk_errors():
+    from httpx import Request
+    from openai import APITimeoutError
+
+    service, api, _ = setup(Gateway(review_response()))
+    warnings = []
+    service.log.warning = warnings.append
+    vision = vision_skill.VisionSkill(service.log, downloader=AsyncMock(side_effect=TimeoutError()))
+    service.vision = vision
+    assert await service._inspect(api, "3.1", {"url": "https://example.invalid/image"}, mid=1) == ("3.1", "")
+
+    vision._prepare_image = AsyncMock(return_value=("image", b"image"))
+    vision._request_image = AsyncMock(side_effect=APITimeoutError(request=Request("POST", "https://example.invalid")))
+    assert await service._inspect(api, "3.2", {}, mid=1) == ("3.2", "")
+    assert warnings == [
+        "识图失败（媒体审稿，消息 1，配图 3.1）：取图超时（TimeoutError）",
+        "识图失败（媒体审稿，消息 1，配图 3.2）：模型请求超时（APITimeoutError）",
+    ]
 
 
 async def test_self_replay_and_recalled_anchor_do_not_send():
@@ -182,9 +261,15 @@ async def test_self_replay_and_recalled_anchor_do_not_send():
     api.send_group_msg.assert_not_awaited()
 
 
-@pytest.mark.parametrize("via_forward, result_confirmed", [(False, True), (True, True), (False, False)])
-async def test_draft_reaction_and_editor_notification_order(via_forward, result_confirmed):
-    service, api, _ = setup(Gateway(review_response()), notify_users=(101, 102, 103))
+@pytest.mark.parametrize("via_forward, result_confirmed, issue_quote", [
+    (False, True, None), (True, True, None), (False, False, None),
+    (False, True, "测试正文"), (True, True, "缺失的证据"),
+])
+async def test_draft_reaction_and_editor_notification_order(via_forward, result_confirmed, issue_quote):
+    response = review_response() if issue_quote is None else review_response({
+        "location": "1", "quote": issue_quote, "kind": "text", "problem": "用词格式不符", "fix": "改成规范写法",
+    })
+    service, api, _ = setup(Gateway(response), notify_users=(101, 102, 103))
     order = []
 
     async def react(action, params, **_):
@@ -210,7 +295,7 @@ async def test_draft_reaction_and_editor_notification_order(via_forward, result_
     assert order[0] == ("reaction", {"message_id": 71, "emoji_id": "289", "set": True})
     assert order[1][0] == "result" and order[1][1][0] == segment("reply", id="71")
     assert order[2] == ("reaction", {"message_id": 71, "emoji_id": "289", "set": False})
-    if result_confirmed:
+    if result_confirmed and issue_quote is None:
         assert order[3][0] == "notification"
         assert [part["data"]["qq"] for part in order[3][1] if part["type"] == "at"] == ["101", "102", "103"]
         assert "".join(part["data"]["text"] for part in order[3][1] if part["type"] == "text").strip() == ""
@@ -223,7 +308,7 @@ async def test_interrupted_review_clears_processing_reaction():
     service, api, _ = setup(Gateway(review_response()), notify_users=(101, 102, 103))
     in_review = asyncio.Event()
 
-    async def blocked_format(*_):
+    async def blocked_format(*_, mid):
         in_review.set()
         await asyncio.Event().wait()
 

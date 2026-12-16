@@ -57,6 +57,24 @@ class OneBotAPI:
             self._last_warn[key] = now
             self.log.warning(msg)
 
+    def _log_private_failure(self, action: str, response, *, http_status: int | None = None):
+        details = {"action": action}
+        if http_status is not None:
+            details["http_status"] = http_status
+        if isinstance(response, dict):
+            for field in ("status", "retcode", "message", "wording", "error"):
+                value = response.get(field)
+                if isinstance(value, str):
+                    for token in (self.http_token, urllib.parse.quote(self.http_token or "", safe="")):
+                        if token:
+                            value = value.replace(token, "[已隐藏]")
+                    details[field] = value[:2000]
+                elif type(value) is int:
+                    details[field] = value
+        else:
+            details["message"] = "未收到 NapCat 回包"
+        self.log.warning(f"NapCat 私聊发送失败 {json.dumps(details, ensure_ascii=False)}")
+
     def _is_timeout_like(self, e: Exception) -> bool:
         if isinstance(e, (TimeoutError, socket.timeout)):
             return True
@@ -142,9 +160,17 @@ class OneBotAPI:
                 if not text:
                     return None
                 return json.loads(text)
-            except urllib.error.URLError as e:
-                # 连接失败/超时
-                raise e
+            except urllib.error.HTTPError as error:
+                if action != "send_private_msg":
+                    raise
+                with error:
+                    text = error.read(8192).decode("utf-8", errors="replace")
+                try:
+                    response = json.loads(text)
+                except ValueError:
+                    response = {"message": text or str(error.reason)}
+                self._log_private_failure(action, response, http_status=error.code)
+                return None
 
         try:
             return await asyncio.to_thread(_do_request)
@@ -216,6 +242,7 @@ class OneBotAPI:
                           and reply.get("retcode") == 0 else None)
                 if (not isinstance(member, dict) or positive_id(member.get("group_id")) != group
                         or positive_id(member.get("user_id")) != user_id):
+                    self._log_private_failure("get_group_member_info", reply)
                     return None
                 params["group_id"] = group
         response = await self._call_prefer_http_no_ws_fallback(
@@ -223,6 +250,9 @@ class OneBotAPI:
             params,
             timeout=6.0,
         )
+        if (not isinstance(response, dict) or response.get("status") != "ok"
+                or type(response.get("retcode")) is not int or response["retcode"] != 0):
+            self._log_private_failure("send_private_msg", response)
         await self._notify_send_confirmed("private", user_id, text, response)
         return response
 

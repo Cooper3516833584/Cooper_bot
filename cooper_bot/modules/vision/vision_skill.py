@@ -24,6 +24,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -51,14 +52,19 @@ from cooper_bot.core.config import (
 )
 
 try:
-    from openai import AsyncOpenAI
+    from openai import APITimeoutError, AsyncOpenAI
 except Exception:  # pragma: no cover - optional dependency
+    APITimeoutError = TimeoutError
     AsyncOpenAI = None
 
 try:
     import aiohttp
 except Exception:  # pragma: no cover - optional dependency
     aiohttp = None
+
+
+_INSPECTION_QUEUE_TIMEOUT = 60
+_INSPECTION_STAGE_TIMEOUT = 36
 
 
 # ============ 数据结构 ============
@@ -162,6 +168,8 @@ _VISION_MAX_OUTPUT_TOKENS = 1600
 
 
 MAX_IMAGE_PIXELS = 20_000_000
+_MAX_COMPRESSION_SOURCE_PIXELS = 32_000_000
+_MAX_COMPRESSION_SOURCE_BYTES = 24 * 1024 * 1024
 _ANIMATED_SAMPLE_FRAMES = 3
 _JPEG_QUALITY = 82
 _NAPCAT_QQ_MOUNT = "/app/.config/QQ"
@@ -294,6 +302,7 @@ class VisionSkill:
         # singleflight：cache_key -> 进行中的 Task
         self._inflight_lock = asyncio.Lock()
         self._inflight: dict[str, asyncio.Task] = {}
+        self._image_preparation_slots = asyncio.Semaphore(self.max_concurrency)
         # 并发限制（只包视觉 API 调用）
         self._semaphore: Optional[asyncio.Semaphore] = None
 
@@ -627,6 +636,7 @@ class VisionSkill:
 
     async def _resolve_one(self, api, slot: VisionSlot) -> VisionResolution:
         source_key = build_source_key(slot)
+        stage = "图片准备"
         try:
             data_url, norm_bytes = await self._prepare_image(api, slot)
             content_hash = hashlib.sha256(norm_bytes).hexdigest()
@@ -643,9 +653,10 @@ class VisionSkill:
                     cache_hit=True,
                 )
 
+            stage = "视觉模型"
             desc, _hit = await self._describe_with_singleflight(cache_key, data_url)
             if not desc:
-                raise RuntimeError("empty vision description")
+                raise _VisionError("视觉模型未返回有效的图片描述")
             return VisionResolution(
                 slot_id=slot.slot_id,
                 status=_VISION_STATUS_READY,
@@ -653,14 +664,15 @@ class VisionSkill:
                 source_key=source_key,
                 content_hash=content_hash,
             )
-        except _PermanentVisionError:
-            return VisionResolution(
-                slot_id=slot.slot_id,
-                status=_VISION_STATUS_PERMANENT,
-                description=_PERMANENT_DESCRIPTION,
-                source_key=source_key,
-            )
-        except Exception:
+        except Exception as error:
+            self.log.warning(f"识图失败（{stage}）：{vision_failure_reason(error)}")
+            if isinstance(error, _PermanentVisionError):
+                return VisionResolution(
+                    slot_id=slot.slot_id,
+                    status=_VISION_STATUS_PERMANENT,
+                    description=_PERMANENT_DESCRIPTION,
+                    source_key=source_key,
+                )
             self._record_negative_source(source_key)
             return VisionResolution(
                 slot_id=slot.slot_id,
@@ -722,7 +734,7 @@ class VisionSkill:
             raw = await self._call_vision_api(data_url)
             desc = self._format_vision_text(raw)
             if not desc:
-                raise RuntimeError("empty vision description")
+                raise _VisionError("视觉模型未返回有效的图片描述")
             self._put_cache(cache_key, desc)
             return desc
 
@@ -745,7 +757,8 @@ class VisionSkill:
 
     # ---------- 下载与预处理 ----------
 
-    async def _prepare_image(self, api, slot) -> tuple[str, bytes]:
+    async def _prepare_image(self, api, slot, *, load_image=None) -> tuple[str, bytes]:
+        load_image = load_image or self._download_and_normalize
         attempted = set()
         failure = None
         refreshed = False
@@ -755,7 +768,7 @@ class VisionSkill:
                 continue
             attempted.add(source)
             try:
-                return await self._download_and_normalize(src, napcat_cache=napcat_cache)
+                return await load_image(src, napcat_cache=napcat_cache)
             except _VisionDownloadError as exc:
                 if failure is None:
                     failure = exc
@@ -763,13 +776,16 @@ class VisionSkill:
                     continue
                 refreshed = True
                 fresh_url = await _refresh_qq_group_image_url(api, src)
-                if not fresh_url or (fresh_url, False) in attempted:
+                if not fresh_url:
+                    failure = _VisionDownloadError("QQ 图片链接授权过期，未取得新的群图授权")
+                    continue
+                if (fresh_url, False) in attempted:
                     continue
                 attempted.add((fresh_url, False))
                 try:
-                    return await self._download_and_normalize(fresh_url)
-                except _VisionDownloadError:
-                    pass
+                    return await load_image(fresh_url)
+                except _VisionDownloadError as refresh_error:
+                    failure = refresh_error
         raise failure or _VisionDownloadError("no source")
 
     async def ocr_image(self, api, slot) -> tuple[str, str]:
@@ -782,31 +798,37 @@ class VisionSkill:
         return text, data_url
 
     async def _download_and_normalize(self, src: str, *, napcat_cache: bool = False) -> tuple[str, bytes]:
+        async with self._image_preparation_slots:
+            return await self._read_and_normalize(src, napcat_cache=napcat_cache)
+
+    async def _read_and_normalize(self, src: str, *, napcat_cache: bool = False) -> tuple[str, bytes]:
+        raw = await self._read_image_source(src, napcat_cache=napcat_cache)
+        if not raw:
+            raise _VisionDownloadError("empty image")
+        limit = self._source_byte_limit
+        if len(raw) > limit:
+            raise _PermanentVisionError(f"图片原文件超过预处理上限（至少 {len(raw)} 字节，上限 {limit} 字节）")
+        return await asyncio.to_thread(self._normalize_image_bytes, raw)
+
+    @property
+    def _source_byte_limit(self) -> int:
+        return max(self.max_image_bytes, min(3 * self.max_image_bytes, _MAX_COMPRESSION_SOURCE_BYTES))
+
+    async def _read_image_source(self, src: str, *, napcat_cache: bool) -> bytes:
         if napcat_cache:
-            raw = await asyncio.to_thread(self._read_napcat_image_cache, src)
-        elif src.startswith(("http://", "https://")):
+            return await asyncio.to_thread(self._read_napcat_image_cache, src)
+        if src.startswith(("http://", "https://")):
             try:
-                raw = await self._fetch_bytes(src)
+                return await self._fetch_bytes(src)
             except _VisionError:
                 raise
             except Exception as exc:
                 raise _VisionDownloadError("image request failed") from exc
-        elif src.startswith("file:///"):
-            p = Path(src[len("file:///"):])
-            raw = self._read_allowed_local_file(p)
-        elif is_direct_image_source(src):
-            p = Path(src)
-            raw = self._read_allowed_local_file(p)
-        else:
-            raise _VisionDownloadError("unsupported source")
-
-        if not raw:
-            raise _VisionDownloadError("empty image")
-        if len(raw) > self.max_image_bytes:
-            raise _PermanentVisionError("image too large")
-
-        # Pillow 预处理是同步 CPU 操作，丢到线程池避免阻塞事件循环
-        return await asyncio.to_thread(self._normalize_image_bytes, raw)
+        if src.startswith("file:///"):
+            return await asyncio.to_thread(self._read_allowed_local_file, Path(src[len("file:///"):]))
+        if is_direct_image_source(src):
+            return await asyncio.to_thread(self._read_allowed_local_file, Path(src))
+        raise _VisionDownloadError("unsupported source")
 
     async def _fetch_bytes(self, url: str) -> bytes:
         if self._downloader is not None:
@@ -817,10 +839,7 @@ class VisionSkill:
                 data = result
             if not data:
                 raise _VisionDownloadError("empty download")
-            raw = bytes(data)
-            if len(raw) > self.max_image_bytes:
-                raise _PermanentVisionError("image too large")
-            return raw
+            return bytes(data)
         if aiohttp is None:
             return await asyncio.to_thread(self._fetch_bytes_urllib_sync, url)
         headers = {"User-Agent": "Mozilla/5.0", "Accept": "image/*"}
@@ -836,14 +855,15 @@ class VisionSkill:
                             raise _QQGroupImageURLExpired("QQ group image URL expired")
                     raise _VisionDownloadError(f"http {resp.status}")
                 content_length = resp.content_length
-                if content_length is not None and int(content_length) > self.max_image_bytes:
-                    raise _PermanentVisionError("image too large")
+                limit = self._source_byte_limit
+                if content_length is not None and content_length > limit:
+                    raise _PermanentVisionError(f"图片原文件超过预处理上限（{content_length} 字节，上限 {limit} 字节）")
                 chunks: list[bytes] = []
                 total = 0
                 async for chunk in resp.content.iter_chunked(64 * 1024):
                     total += len(chunk)
-                    if total > self.max_image_bytes:
-                        raise _PermanentVisionError("image too large")
+                    if total > limit:
+                        raise _PermanentVisionError(f"图片下载超过预处理上限（至少 {total} 字节，上限 {limit} 字节）")
                     chunks.append(chunk)
                 if not chunks:
                     raise _VisionDownloadError("empty body")
@@ -856,16 +876,13 @@ class VisionSkill:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*"})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                data = resp.read(self.max_image_bytes + 1)
+                return resp.read(self._source_byte_limit + 1)
         except HTTPError as exc:
             if exc.code == 400 and exc.geturl() == url and _qq_group_image_query(url):
                 with exc:
                     if _qq_group_image_expired(exc.read(_QQ_IMAGE_ERROR_MAX_BYTES)):
                         raise _QQGroupImageURLExpired("QQ group image URL expired") from None
-            raise
-        if len(data) > self.max_image_bytes:
-            raise _PermanentVisionError("image too large")
-        return data
+            raise _VisionDownloadError(f"http {exc.code}") from None
 
     def _read_napcat_image_cache(self, src: str) -> bytes:
         relative = PurePosixPath(src).relative_to(_NAPCAT_QQ_MOUNT)
@@ -894,7 +911,7 @@ class VisionSkill:
             if not resolved.is_file():
                 raise _VisionDownloadError("local image missing")
             with resolved.open("rb") as image:
-                return image.read(self.max_image_bytes + 1)
+                return image.read(self._source_byte_limit + 1)
         except OSError as exc:
             raise _VisionDownloadError("local read failed") from exc
 
@@ -940,9 +957,18 @@ class VisionSkill:
     def _normalize_image_bytes(self, raw: bytes) -> tuple[str, bytes]:
         try:
             with Image.open(io.BytesIO(raw)) as im:
+                width, height = im.size
+                pixels = width * height
+                if pixels > _MAX_COMPRESSION_SOURCE_PIXELS:
+                    raise _PermanentVisionError(
+                        f"图片超过解码像素上限（{width}×{height}，上限 {_MAX_COMPRESSION_SOURCE_PIXELS} 像素）"
+                    )
                 if getattr(im, "n_frames", 1) > 1:
                     data_url, norm_bytes = self._normalize_animated(im)
                 else:
+                    if pixels > MAX_IMAGE_PIXELS or len(raw) > self.max_image_bytes:
+                        # JPEG 可在解码时降采样，其他格式仍受上述像素上限约束。
+                        im.draft("RGB", (self.max_edge, self.max_edge))
                     data_url, norm_bytes = self._normalize_static(im)
         except (UnidentifiedImageError, OSError, ValueError):
             raise _PermanentVisionError("invalid image")
@@ -951,15 +977,9 @@ class VisionSkill:
         return data_url, norm_bytes
 
     def _normalize_static(self, im: Image.Image) -> tuple[str, bytes]:
-        width, height = im.size
-        if int(width) * int(height) > MAX_IMAGE_PIXELS:
-            raise _PermanentVisionError("too many pixels")
         frame = im.convert("RGB")
         frame.thumbnail((self.max_edge, self.max_edge), Image.LANCZOS)
-        buf = io.BytesIO()
-        frame.save(buf, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
-        norm_bytes = buf.getvalue()
-        return _to_data_url(norm_bytes, "image/jpeg"), norm_bytes
+        return self._encode_jpeg(frame)
 
     def _normalize_animated(self, im: Image.Image) -> tuple[str, bytes]:
         total = max(1, int(getattr(im, "n_frames", 1)))
@@ -981,10 +1001,18 @@ class VisionSkill:
         for i, frame in enumerate(frames):
             sheet.paste(frame, (i * frame_w, 0))
             draw.text((i * frame_w + 4, 4), f"帧{i + 1}", fill=(255, 0, 0))
-        buf = io.BytesIO()
-        sheet.save(buf, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
-        norm_bytes = buf.getvalue()
-        return _to_data_url(norm_bytes, "image/jpeg"), norm_bytes
+        return self._encode_jpeg(sheet)
+
+    def _encode_jpeg(self, frame: Image.Image) -> tuple[str, bytes]:
+        while True:
+            buf = io.BytesIO()
+            frame.save(buf, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
+            norm_bytes = buf.getvalue()
+            if len(norm_bytes) <= self.max_image_bytes:
+                return _to_data_url(norm_bytes, "image/jpeg"), norm_bytes
+            if frame.size == (1, 1):
+                raise _PermanentVisionError("图片压缩后仍超过识图字节上限")
+            frame = frame.resize((max(1, frame.width // 2), max(1, frame.height // 2)), Image.LANCZOS)
 
     # ---------- API 调用 ----------
 
@@ -994,17 +1022,23 @@ class VisionSkill:
         return await self._ask_image(data_url, self._vision_system_prompt, _VISION_MAX_OUTPUT_TOKENS)
 
     async def inspect_image_json(self, api, slot, prompt: str, *, max_tokens: int) -> Optional[dict]:
-        data_url, _ = await self._prepare_image(api, slot)
-        return await self.ask_image_json(data_url, prompt, max_tokens=max_tokens)
+        async with _inspection_phase(self._image_preparation_slots, "取图"):
+            data_url, _ = await self._prepare_image(api, slot, load_image=self._read_and_normalize)
+        async with _inspection_phase(self._get_semaphore(), "模型请求"):
+            raw = await self._request_image(data_url, prompt, max_tokens)
+        return _parse_vision_json(raw)
 
     async def ask_image_json(self, data_url: str, prompt: str, *, max_tokens: int) -> Optional[dict]:
         return _parse_vision_json(await self._ask_image(data_url, prompt, max_tokens))
 
     async def _ask_image(self, data_url: str, prompt: str, max_tokens: int) -> str:
         async with self._get_semaphore():
-            return await self.gateway.vision_describe(
-                data_url, system_prompt=prompt, max_tokens=max_tokens, timeout=self.timeout_seconds, client=self._client,
-            )
+            return await self._request_image(data_url, prompt, max_tokens)
+
+    async def _request_image(self, data_url: str, prompt: str, max_tokens: int) -> str:
+        return await self.gateway.vision_describe(
+            data_url, system_prompt=prompt, max_tokens=max_tokens, timeout=self.timeout_seconds, client=self._client,
+        )
 
     def _format_vision_text(self, raw: str) -> str:
         obj = _parse_vision_json(raw)
@@ -1104,6 +1138,39 @@ class _QQGroupImageURLExpired(_VisionDownloadError):
 
 class _PermanentVisionError(_VisionError):
     """永久错误：非法路径/非图片/像素超限等，不再重试。"""
+
+
+@asynccontextmanager
+async def _inspection_phase(semaphore: asyncio.Semaphore, stage: str) -> AsyncIterator[None]:
+    try:
+        async with asyncio.timeout(_INSPECTION_QUEUE_TIMEOUT):
+            await semaphore.acquire()
+    except TimeoutError as error:
+        raise _VisionError(f"{stage}排队超时") from error
+    try:
+        async with asyncio.timeout(_INSPECTION_STAGE_TIMEOUT):
+            yield
+    except (TimeoutError, APITimeoutError) as error:
+        raise _VisionError(f"{stage}超时") from error
+    except _VisionDownloadError as error:
+        if isinstance(error.__cause__, TimeoutError):
+            raise _VisionError(f"{stage}超时") from error.__cause__
+        raise
+    finally:
+        semaphore.release()
+
+
+def vision_failure_reason(error: Exception) -> str:
+    if isinstance(error, _VisionError):
+        reason = str(error)
+        if error.__cause__ is not None:
+            reason += f"（{type(error.__cause__).__name__}）"
+        return reason
+    if isinstance(error, TimeoutError):
+        return "视觉检查超时"
+    status = getattr(error, "status_code", None)
+    error_type = type(error).__name__
+    return f"{error_type}（HTTP {status}）" if isinstance(status, int) else error_type
 
 
 def _qq_group_image_query(url: str):

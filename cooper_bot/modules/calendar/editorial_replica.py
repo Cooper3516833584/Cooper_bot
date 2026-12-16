@@ -17,7 +17,7 @@ class EditorialReplica:
     topics: TopicReminderService
 
 
-def create_replica(log, group_id, *, history, gateway, vision, roster_group_id=GROUP_ID):
+def create_replica(log, group_id, *, history, gateway, vision, roster_group_id=GROUP_ID, submission_labels=None):
     editor_duty = EditorDutyService(
         log, group_id=group_id, roster_group_id=roster_group_id,
         state_path=STATE_DIR / "editor_duty" / f"{group_id}.json",
@@ -28,7 +28,7 @@ def create_replica(log, group_id, *, history, gateway, vision, roster_group_id=G
         editor_duty=editor_duty,
         submission=SubmissionService(
             log, group_id=group_id, editor_duty=editor_duty, history=history, gateway=gateway, vision=vision,
-            submission_tag=f"【疑似投稿·群{group_id}】",
+            submission_tag=f"【疑似投稿·群{group_id}】", submission_labels=submission_labels,
         ),
         topics=TopicReminderService(
             log, replica_group_id=group_id, state_path=STATE_DIR / "topic_reminder" / f"{group_id}.json",

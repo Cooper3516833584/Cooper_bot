@@ -41,6 +41,7 @@ _NEWS_KEYWORDS = (
     "暴雨预警", "台风预警", "重大事故", "交通事故", "突发事故", "伤亡", "食物中毒",
     "警情通报", "情况通报", "官方通报", "应急响应", "抢险救援", "交通管制", "道路封闭",
     "停课通知", "停水通知", "停电通知", "校园网故障", "全校通知", "紧急通知", "总台记者", "突发新闻",
+    "清理", "东九", "东十二", "西五", "西十二", "教学楼", "考场", "管理", "集中", "物业", "服务部",
     *_NOTICE_WORDS,
 )
 _IMAGE_NOTICE_KEYWORDS = (*_SUBMISSION_KEYWORDS, *_NEWS_KEYWORDS, "通知", "公告", "通告", "公示", "预警", "报名",
@@ -151,7 +152,7 @@ class _Message:
 
 class SubmissionService:
     def __init__(self, log, *, editor_duty, history, gateway, vision, admins=ADMIN_USERS, delay=60,
-                 group_id=GROUP_ID, submission_tag=_SUBMISSION_TAG):
+                 group_id=GROUP_ID, submission_tag=_SUBMISSION_TAG, submission_labels=None):
         self.log = log
         self.group_id = group_id
         self._submission_tag = submission_tag
@@ -159,6 +160,7 @@ class SubmissionService:
         self.history = history
         self.gateway = gateway
         self.vision = vision
+        self.submission_labels = submission_labels
         self.admins = tuple(sorted(qq for qq in admins if type(qq) is int and qq > 0))
         self.mode = editor_duty.submission_delivery
         self.delay = delay
@@ -204,7 +206,7 @@ class SubmissionService:
             self._schedule(api, bot, row, "资讯关键词")
         elif row.links:
             self._schedule(api, bot, row, "链接")
-        if row.images:
+        elif row.image_only:
             self._schedule(api, bot, row, "图片")
 
     def _schedule(self, api, bot, row, reason):
@@ -214,16 +216,14 @@ class SubmissionService:
 
     async def _window(self, api, bot, lower, upper):
         rows = {}
-        complete = lower >= self._history_start
-        if not complete:
+        if lower < self._history_start:
             result = await self.history.fetch(api, scene="group", target_id=self.group_id, bot_id=bot,
                                               lower=lower, upper=upper + 1, limit=_MAX_ROWS, max_pages=8)
             for event in result.messages:
                 if row := _Message.from_event(event):
                     rows[row.id] = row
-            complete = result.complete and (result.floor is None or result.floor <= lower)
         rows.update((row.id, row) for row in self._rows.values() if lower <= row.stamp <= upper)
-        return sorted(rows.values(), key=lambda row: row.stamp), complete
+        return sorted(rows.values(), key=lambda row: row.stamp)
 
     async def _image_description(self, api, row):
         if not row.images or not self.vision.ready:
@@ -310,7 +310,7 @@ class SubmissionService:
         related_ids = {anchor.id}
         if reason in _CONTEXT_REASONS:
             upper = anchor.stamp + _MINUTE
-            rows, _ = await self._window(api, bot, upper - 299, upper)
+            rows = await self._window(api, bot, upper - 299, upper)
             nearby = [row for row in rows if abs(row.stamp - anchor.stamp) <= _MINUTE]
             related = next((row for row in rows if row.id == anchor.reply), None)
             if related is None:
@@ -320,36 +320,23 @@ class SubmissionService:
             image = await self._image_description(api, related)
             link_row = anchor if anchor.links else related
         elif reason == "图片":
-            rows, complete = await self._window(api, bot, anchor.stamp - _MINUTE, anchor.stamp + _MINUTE)
-            captions = [row for row in rows if row.text]
-            if complete and len(captions) == 1:
-                caption = captions[0]
-                related_ids.add(caption.id)
-                rows = [row for row in rows if row.id in related_ids]
-                image = await self._image_description(api, anchor)
-                if not image:
-                    return
-                link_row = next((item for item in (anchor, caption)
-                                 if any(wechat_article_key(url) for url in item.links)), None)
-                nearby = [anchor, caption]
-            else:
-                if not anchor.image_only or not self.vision.ready:
-                    return
-                slots = self.vision.create_slots_from_event({"message": anchor.images}, message_id=anchor.id)
-                if not slots:
-                    return
-                ocr_text, image_url = await self.vision.ocr_image(api, slots[0])
-                scanned = re.sub(r"\s+", "", ocr_text)
-                if not image_url or not any(keyword in scanned for keyword in _IMAGE_NOTICE_KEYWORDS):
-                    return
-                reason = "图片关键词"
-                upper = anchor.stamp + _MINUTE
-                rows, _ = await self._window(api, bot, upper - 299, upper)
-                if all(row.id != anchor.id for row in rows):
-                    rows.append(anchor)
+            if not self.vision.ready:
+                return
+            slots = self.vision.create_slots_from_event({"message": anchor.images}, message_id=anchor.id)
+            if not slots:
+                return
+            ocr_text, image_url = await self.vision.ocr_image(api, slots[0])
+            scanned = re.sub(r"\s+", "", ocr_text)
+            if not image_url or not any(keyword in scanned for keyword in _IMAGE_NOTICE_KEYWORDS):
+                return
+            reason = "图片关键词"
+            upper = anchor.stamp + _MINUTE
+            rows = await self._window(api, bot, upper - 299, upper)
+            if all(row.id != anchor.id for row in rows):
+                rows.append(anchor)
         else:
             lower = anchor.stamp - _MINUTE if any(wechat_article_key(url) for url in anchor.links) else anchor.stamp
-            nearby, _ = await self._window(api, bot, lower, anchor.stamp + _MINUTE)
+            nearby = await self._window(api, bot, lower, anchor.stamp + _MINUTE)
             rows.extend(row for row in nearby if row.id != anchor.id and row.text
                         and ((row.user == anchor.user and row.stamp >= anchor.stamp) or row.reply == anchor.id))
             link_row = anchor
@@ -573,7 +560,11 @@ class SubmissionService:
             private_context = {"group_id": self.editor_duty.group_id} if self.mode == "editors" else {}
             delivered = False
             for qq in recipients:
-                payload = await api.send_private_msg(qq, message, **private_context)
+                try:
+                    payload = await api.send_private_msg(qq, message, **private_context)
+                except Exception as error:
+                    self.log.warning(f"投稿线索私聊送达未确认 ({type(error).__name__})")
+                    continue
                 if (not isinstance(payload, dict) or payload.get("status") != "ok"
                         or type(payload.get("retcode")) is not int or payload["retcode"] != 0):
                     self.log.warning("投稿线索私聊送达未确认")
@@ -581,4 +572,6 @@ class SubmissionService:
                 delivered = True
                 self._sent.update((key, time.monotonic() + 3600) for key in keys)
                 self._delivered_today[text] = datetime.now(_TZ).date()
+            if delivered and self.mode == "editors" and self.submission_labels is not None:
+                await self.submission_labels.publish(api, bot, self.group_id, text)
             return delivered

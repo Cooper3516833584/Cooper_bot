@@ -430,25 +430,48 @@ async def test_editor_mode_only_delivers_content_to_the_duty_roster(runner, edit
     assert all(call.kwargs == {"group_id": GROUP_ID} for call in api.send_private_msg.await_args_list)
 
 
-@pytest.mark.parametrize("offsets,positive", [((), False), ((-61, 60), True), ((-60, 60), False)])
-async def test_image_requires_exactly_one_text_in_both_directions(runner, offsets, positive):
+@pytest.mark.parametrize("mode,retcodes,mirrored", [
+    ("editors", [0, 0], True), ("editors", [1, 0], True), ("editors", [1, 1], False), ("admin", [0], False),
+])
+async def test_submission_mirror_follows_confirmed_editor_private_send(runner, mode, retcodes, mirrored):
+    svc, api = runner
+    svc.mode = mode
+    svc.editor_duty.editors_on_duty.return_value = {88, 89}
+    svc.submission_labels = SimpleNamespace(publish=AsyncMock())
+    api.send_private_msg.side_effect = [
+        {"status": "ok" if code == 0 else "failed", "retcode": code} for code in retcodes
+    ]
+    svc.observe_event(api, event(1, int(time.time()), "投稿，部分教学楼延长晚间开放时间。"))
+    await finish(svc)
+    assert api.send_private_msg.await_count == len(retcodes)
+    assert svc.submission_labels.publish.await_count == int(mirrored)
+    if mirrored:
+        svc.submission_labels.publish.assert_awaited_once_with(
+            api, 9, GROUP_ID, "【疑似投稿】校园新消息\n部分教学楼延长晚间开放时间。",
+        )
+
+
+@pytest.mark.parametrize("offset", [-60, 60, None])
+async def test_image_with_one_ordinary_text_does_not_trigger_submission(runner, offset):
     svc, api = runner
     stamp = int(time.time()) - 70
-    svc.observe_event(api, event(1, stamp, segments=(IMAGE,)))
-    for mid, offset in enumerate(offsets, 2):
-        svc.observe_event(api, event(mid, stamp + offset, f"原始素材 {offset}"))
+    if offset is None:
+        svc.observe_event(api, event(1, stamp, "普通消息", segments=(IMAGE,)))
+    else:
+        svc.observe_event(api, event(1, stamp, segments=(IMAGE,)))
+        svc.observe_event(api, event(2, stamp + offset, "普通消息"))
     await finish(svc)
-    assert svc.vision.resolve_slots.await_count == int(positive)
-    assert svc.gateway.chat.call_count == int(positive)
-    assert api.send_private_msg.await_count == int(positive)
-    if positive:
+    svc.vision.resolve_slots.assert_not_awaited()
+    svc.vision.ask_image_json.assert_not_awaited()
+    svc.gateway.chat.assert_not_called()
+    api.send_private_msg.assert_not_awaited()
+    if offset is None:
         svc.vision.ocr_image.assert_not_awaited()
-        payload = json.loads(svc.gateway.chat.call_args.args[0][1]["content"])
-        assert payload["关联图片内容"] == "截图说明教室开放时间延长"
-        assert [row["正文"] for row in payload["群消息"]] == ["", "原始素材 60"]
 
 
-@pytest.mark.parametrize("scanned,score", [("磁盘清理完成", None), ("教室开放通\n知", 1), ("教室开放通\n知", 2)])
+@pytest.mark.parametrize("scanned,score", [
+    ("磁盘空间统计", None), ("磁盘清理完成", 1), ("教室开放通\n知", 1), ("教室开放通\n知", 2),
+])
 async def test_standalone_image_ocr_gates_multimodal_review(runner, scanned, score):
     svc, api = runner
     svc.delay = 0.02
@@ -458,7 +481,8 @@ async def test_standalone_image_ocr_gates_multimodal_review(runner, scanned, sco
     result = json.loads(svc.gateway.chat.return_value)
     svc.vision.ask_image_json.return_value = {**result, "source": 2, "editorial_score": score}
     for row in (event(1, stamp - 240, "窗口外"), event(2, stamp - 120, "有人问晚上几点关门"),
-                event(3, stamp, segments=(IMAGE,)), event(4, stamp, "其他群", group=20)):
+                event(3, stamp, segments=(IMAGE,)), event(4, stamp, "其他群", group=20),
+                event(5, stamp + 3, "谢谢")):
         svc.observe_event(api, row)
     await asyncio.sleep(0)
     svc.vision.ocr_image.assert_not_awaited()
@@ -475,7 +499,7 @@ async def test_standalone_image_ocr_gates_multimodal_review(runner, scanned, sco
         payload = json.loads(prompt.splitlines()[-1])
         assert payload["图片OCR"] == scanned
         assert payload["触发序号"] == 2 and payload["群消息"][1]["图片"] is True
-        assert [row["正文"] for row in payload["群消息"]] == ["有人问晚上几点关门", ""]
+        assert [row["正文"] for row in payload["群消息"]] == ["有人问晚上几点关门", "", "谢谢"]
     if score == 2:
         assert api.send_private_msg.await_args.args[1].startswith("【疑似投稿】")
 
@@ -489,19 +513,18 @@ async def test_multiple_images_without_captions_do_not_enter_single_image_ocr(ru
     api.send_private_msg.assert_not_awaited()
 
 
-async def test_image_history_gap_and_admin_mode_without_roster_lookup(runner):
+async def test_keyword_review_keeps_related_image_from_partial_history(runner):
     svc, api = runner
     svc.on_connect()
     svc.editor_duty.editors_on_duty.return_value = None
     stamp = int(time.time())
-    caption = event(1, stamp - 20, "关于校内考试")
-    svc.history.fetch.return_value = HistoryResult(False, (caption,))
-    svc.observe_event(api, event(2, stamp, segments=(IMAGE,)))
+    picture = event(1, stamp - 20, segments=(IMAGE,))
+    svc.history.fetch.return_value = HistoryResult(False, (picture,))
+    svc.observe_event(api, event(2, stamp, "投稿"))
     await finish(svc)
-    svc.gateway.chat.assert_not_called()
-    svc.history.fetch.return_value = HistoryResult(True, (caption,))
-    svc.observe_event(api, event(3, stamp, segments=(IMAGE,)))
-    await finish(svc)
+    payload = json.loads(svc.gateway.chat.call_args.args[0][1]["content"])
+    assert payload["触发"] == "投稿字眼"
+    assert payload["关联图片内容"] == "截图说明教室开放时间延长"
     assert svc.history.fetch.await_args.kwargs["target_id"] == GROUP_ID
     assert api.send_private_msg.await_args.args[0] == 99
     svc.editor_duty.editors_on_duty.assert_not_awaited()

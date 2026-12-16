@@ -1,5 +1,7 @@
 import asyncio
+import io
 import json
+from urllib.error import HTTPError
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -7,6 +9,7 @@ import pytest
 
 import client
 from cooper_bot.core.onebot import OneBotAPI
+from cooper_bot.modules.calendar.submission_labels import SUBMISSION_LABEL_GROUP_ID
 from cooper_bot.modules.history.historysvc import MessageHistoryService
 from cooper_bot.modules.history.recovery_store import RecoveryStore
 from test.unit.test_onebot_message_context import _service, event
@@ -43,7 +46,12 @@ async def test_ws_observes_before_routing_skips_self_and_rebinds_ack_after_recon
     completed = [asyncio.Event(), asyncio.Event()]
     apis = []
     index = [0]
-    posts = [[event(mid="first"), event(post="message_sent", mid="bot1", user=90001), event(mid="self", user=90001)], [event(mid="second")]]
+    label_group = SUBMISSION_LABEL_GROUP_ID
+    labeling = SimpleNamespace(group_id=label_group, observe_event=AsyncMock())
+    posts = [[event(mid="first"), event(post="message_sent", mid="bot1", user=90001), event(mid="self", user=90001),
+              event(group=label_group, mid="vote", message="2"),
+              event(group=label_group, mid="mention", message="[CQ:at,qq=90001] 聊一下"),
+              event(group=label_group, mid="chat-command", message="/aichat 你好")], [event(mid="second")]]
 
     class WS:
         def __init__(self, number): self.number = number
@@ -70,6 +78,7 @@ async def test_ws_observes_before_routing_skips_self_and_rebinds_ack_after_recon
         assert evt["message_id"] in {"first", "second"}
         assert service.find_chat_message_by_msg_id("group:20001", evt["message_id"])
         await kwargs["api"].send_group_msg(20001, "scheduled reply")
+        await kwargs["api"].send_group_msg(label_group, "label confirmation")
         completed[kwargs["api"].ws.number].set()
 
     original_build = client.build_ctx
@@ -107,6 +116,7 @@ async def test_ws_observes_before_routing_skips_self_and_rebinds_ack_after_recon
             email_notify_service=SimpleNamespace(scheduler_loop=scheduler), moderation_service=moderation,
             speech_service=speech,
             topic_reminder_service=SimpleNamespace(scheduler_loop=topic_scheduler),
+            submission_labels=labeling,
         )
     await client._POST_SYNC_TASK
     assert client.dispatch.await_count == 2
@@ -116,6 +126,10 @@ async def test_ws_observes_before_routing_skips_self_and_rebinds_ack_after_recon
     assert topic_connections == apis and topic_closed == apis
     assert service.find_chat_message_by_msg_id("group:20001", "ack0")
     assert service.find_chat_message_by_msg_id("group:20001", "ack1")
+    assert [call.args[1]["message_id"] for call in labeling.observe_event.await_args_list] == [
+        "vote", "mention", "chat-command",
+    ]
+    assert not service._load_active_chat_history(f"group:{label_group}")
 
 
 async def test_restarted_ws_routes_new_offline_command_but_never_reruns_answered_command(tmp_path, monkeypatch):
@@ -189,6 +203,28 @@ async def test_send_ack_is_confirmed_only_and_does_not_retry(scene, response):
     api._call_ws.assert_not_awaited()
     rows = service._load_active_chat_history(f"{scene}:{target}")
     assert len(rows) == (1 if response and response.get("data", {}).get("message_id") else 0)
+
+
+@pytest.mark.parametrize("http_error", [False, True])
+async def test_private_send_logs_napcat_error_fields_without_logging_token(monkeypatch, http_error):
+    log = Mock()
+    api = OneBotAPI(None, log, http_base="http://localhost", http_token="private-token")
+    response = {"status": "failed", "retcode": 1200, "message": "发送超时", "wording": "token=private-token"}
+    if http_error:
+        error = HTTPError("http://localhost/send_private_msg", 400, "Bad Request", {},
+                          io.BytesIO(json.dumps(response).encode()))
+        monkeypatch.setattr("urllib.request.urlopen", Mock(side_effect=error))
+    else:
+        api._call_http = AsyncMock(return_value=response)
+
+    assert await api.send_private_msg(10001, "原始投稿正文") is (None if http_error else response)
+    original_log = log.warning.call_args_list[0].args[0]
+    detail = json.loads(original_log.removeprefix("NapCat 私聊发送失败 "))
+    assert detail["action"] == "send_private_msg"
+    assert detail["retcode"] == 1200 and detail["message"] == "发送超时"
+    assert detail["wording"] == "token=[已隐藏]"
+    assert detail.get("http_status") == (400 if http_error else None)
+    assert "原始投稿正文" not in original_log
 
 
 @pytest.mark.asyncio

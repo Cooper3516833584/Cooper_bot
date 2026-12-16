@@ -552,15 +552,62 @@ async def test_resolve_concurrent_peak_gt_one() -> None:
 
 @pytest.mark.asyncio
 async def test_image_too_large_is_permanent() -> None:
-    svc = _make_skill(downloader=lambda url: b"x" * 2048)
+    log = _DummyLog()
+    svc = _make_skill(log, downloader=lambda url: b"x" * 4096)
     svc.max_image_bytes = 1024
-    slot = _image_slot("big:1", url="https://a/1.png")
+    slot = _image_slot("big:1", url="https://a/1.png?token=secret")
     resolutions = await svc.resolve_slots(_FakeAPI(), [slot])
     assert resolutions[0].status == "permanent_error"
+    assert any("预处理上限" in entry and "3072" in entry for entry in log.records)
+    assert all("token=secret" not in entry for entry in log.records)
     # permanent 后不再重复解析
     slot.status = "permanent_error"
     resolutions2 = await svc.resolve_slots(_FakeAPI(), [slot])
     assert resolutions2 == []
+
+
+@pytest.mark.parametrize("overflow", ["bytes", "pixels"])
+async def test_large_qq_image_is_reduced_before_model(monkeypatch, overflow):
+    from cooper_bot.modules.vision import vision_skill
+
+    original = io.BytesIO()
+    Image.effect_noise((320, 320), 80).convert("RGB").save(original, format="JPEG", quality=95)
+    source = "https://gchat.qpic.cn/download?appid=1407&fileid=large&rkey=expired"
+    _mock_image_http(monkeypatch, -5503007, original.getvalue())
+    svc = _make_skill(content='{"observation":"测试图片"}')
+    svc._downloader = None
+    svc.max_edge = 128
+    if overflow == "bytes":
+        svc.max_image_bytes = len(original.getvalue()) // 2
+    else:
+        monkeypatch.setattr(vision_skill, "MAX_IMAGE_PIXELS", 100_000)
+    api = SimpleNamespace(call=AsyncMock(return_value=_rkey_response("current")))
+
+    item = await svc.inspect_image_json(api, _image_slot("big:1", url=source), "检查图片", max_tokens=450)
+
+    assert item == {"observation": "测试图片"}
+    sent_url = svc._client.chat.completions.calls[0]["messages"][0]["content"][1]["image_url"]["url"]
+    compressed = base64.b64decode(sent_url.partition(",")[2])
+    assert len(compressed) <= svc.max_image_bytes
+    with Image.open(io.BytesIO(compressed)) as resized:
+        assert resized.format == "JPEG"
+        assert resized.size == (128, 128)
+
+
+async def test_image_over_decode_pixel_ceiling_is_rejected(monkeypatch):
+    from cooper_bot.modules.vision import vision_skill
+
+    original = io.BytesIO()
+    Image.new("RGB", (20, 10)).save(original, format="PNG")
+    monkeypatch.setattr(vision_skill, "_MAX_COMPRESSION_SOURCE_PIXELS", 100)
+    log = _DummyLog()
+    svc = _make_skill(log, downloader=lambda _: original.getvalue())
+
+    result = await svc.resolve_slots(_FakeAPI(), [_image_slot("big:1", url="https://a/1.png")])
+
+    assert result[0].status == "permanent_error"
+    assert not svc._client.chat.completions.calls
+    assert any("解码像素上限" in entry and "20×10" in entry for entry in log.records)
 
 
 @pytest.mark.asyncio
