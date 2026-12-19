@@ -48,6 +48,7 @@ from cooper_bot.modules.history.offline_sync import configured_ids, recover_scop
 from cooper_bot.modules.history.recovery_store import RecoveryStore
 from cooper_bot.modules.email_notify.mail_notify import EmailNotifyService
 from cooper_bot.modules.vision.vision_skill import VisionSkill
+from cooper_bot.modules.wechat_mp.factory import create_wechat_draft_service
 from cooper_bot.modules.moderation.service import ModerationService
 from cooper_bot.commands.kick_commands import handle_kick_command, parse_kick_command, personal_level
 from cooper_bot.modules.ai.message_context import is_self_message, positive_id
@@ -285,6 +286,7 @@ async def run_forever():
         except (OSError, ValueError) as exc:
             log.warning(f"媒体群稿件规则读取失败 ({type(exc).__name__})")
     context_cleanup = asyncio.create_task(history_service.store.cleanup_loop(log))
+    wechat_drafts = create_wechat_draft_service(log, aisvc.gateway)
     try:
         # Kimi CLI 的 WebSearch 需要一个搜索服务端点；失败只记日志，不影响其他功能。
         search_bridge = start_kimi_search_bridge(log)
@@ -305,6 +307,7 @@ async def run_forever():
             submission_labels=submission_labels,
             manuscript_reviews=manuscript_reviews,
             editorial_replicas=editorial_replicas,
+            wechat_drafts=wechat_drafts,
         )
     finally:
         context_cleanup.cancel()
@@ -330,6 +333,7 @@ async def _run_bot_loop(
     submission_labels=None,
     manuscript_reviews=None,
     editorial_replicas=(),
+    wechat_drafts=None,
 ):
     global _POST_SYNC_TASK
     label_group_id = submission_labels.group_id if submission_labels is not None else None
@@ -597,6 +601,7 @@ async def _run_bot_loop(
                                     vision_skill=vision_skill,
                                     calendar_service=calendar_service,
                                     moderation=moderation_service,
+                                    wechat_drafts=wechat_drafts,
                                 )
                                 if save_handin is not None:
                                     await save_handin()
@@ -775,6 +780,8 @@ async def _run_bot_loop(
                     await asyncio.gather(*editorial_tasks, return_exceptions=True)
                     if moderation_service is not None:
                         await moderation_service.close()
+                    if wechat_drafts is not None:
+                        await wechat_drafts.close()
                     for t in (cleanup_task, scheduler_task, calendar_task, email_notify_task):
                         t.cancel()
                     await asyncio.gather(

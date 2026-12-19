@@ -314,28 +314,59 @@ async def test_web_search_only_adds_supported_facts_to_the_reminder(runner, outc
     svc, api = runner
     news_url = "https://www.hust.edu.cn/news/opening-hours.htm"
     evidence = "开放时间统一延长至晚上十一点"
-    initial_result = svc.gateway.chat.return_value
+    initial_result = json.dumps({**json.loads(svc.gateway.chat.return_value), "summary": "华科部分教学楼延长晚间开放时间。"})
+    svc.gateway.chat.return_value = initial_result
     supplement = {
         "source": 1,
+        "event_anchor": "华科",
         "evidence": evidence if outcome != "unsupported" else "全校教学楼均通宵开放",
         "addition": "校方公布，相关教学楼开放至晚上十一点。",
     }
     if outcome == "timeout":
         svc.gateway.search_web.side_effect = TimeoutError
     else:
-        svc.gateway.search_web.return_value = [{"title": "教学楼开放公告", "url": news_url, "snippet": evidence}]
+        svc.gateway.search_web.return_value = [{"title": "华中科技大学教学楼开放公告", "url": news_url, "snippet": evidence}]
         svc.gateway.chat.side_effect = [initial_result, json.dumps({} if outcome == "unrelated" else supplement)]
     svc.observe_event(api, event(1, int(time.time()), "投稿，部分教学楼延长晚间开放时间。"))
     await finish(svc)
 
     svc.gateway.search_web.assert_called_once_with("校园新消息", timeout=6.0)
-    expected = ["【疑似投稿】校园新消息", "部分教学楼延长晚间开放时间。"]
+    expected = ["【疑似投稿】校园新消息", "华科部分教学楼延长晚间开放时间。"]
     if outcome == "matched":
         expected += [supplement["addition"], news_url]
         search_input = json.loads(svc.gateway.chat.call_args.args[0][-1]["content"])
         assert search_input["sources"][0]["snippet"] == evidence
     assert svc.gateway.chat.call_count == (1 if outcome == "timeout" else 2)
     api.send_private_msg.assert_awaited_once_with(99, "\n".join(expected))
+
+
+@pytest.mark.parametrize("draft,anchor", [
+    ("群内提示称，气温下降导致热水供水不足，请合理安排时间。", "热水供水不足"),
+    ("华科群内提示称，近期后勤服务中心热水供水不足。", "后勤服务中心"),
+])
+async def test_search_addendum_rejects_other_university_even_if_model_selects_it(runner, draft, anchor):
+    svc, api = runner
+    evidence = "后勤服务中心提醒，气温下降导致热水供水不足。"
+    initial = {**json.loads(svc.gateway.chat.return_value), "title": "热水供应提醒", "summary": draft}
+    svc.gateway.search_web.return_value = [{"title": "台湾海洋大学第四宿舍公告", "snippet": evidence,
+                                            "url": "https://stu.ntou.edu.tw/p/16-1023-119549.php"}]
+    svc.gateway.chat.side_effect = [json.dumps(initial), json.dumps({
+        "source": 1, "event_anchor": anchor, "evidence": evidence, "addition": "台湾海洋大学第四宿舍有电热水器。",
+    })]
+    svc.observe_event(api, event(1, int(time.time()), "投稿，热水供应有变化。"))
+    await finish(svc)
+    api.send_private_msg.assert_awaited_once_with(99, f"【疑似投稿】热水供应提醒\n{draft}")
+
+
+async def test_search_addendum_accepts_evidence_from_the_same_wechat_article(runner):
+    svc, _ = runner
+    url = "https://mp.weixin.qq.com/s/notice"
+    evidence = "热水供应时间调整至晚上十一点。"
+    svc.gateway.search_web.return_value = [{"title": "热水通知", "snippet": evidence, "url": url + "?scene=2"}]
+    svc.gateway.chat.return_value = json.dumps({"source": 1, "evidence": evidence, "addition": evidence})
+    assert await svc._search_addendum("热水通知", "群内转发了一则热水通知。", (url + "?scene=1",)) == (
+        evidence, url + "?scene=2",
+    )
 
 
 @pytest.mark.parametrize("duplicate", [True, False])

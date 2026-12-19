@@ -1,0 +1,322 @@
+"""Read quoted forwards and split tagged quick-news items without rewriting them."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+import re
+
+from cooper_bot.modules.ai.message_context import message_segments, request_message_id
+
+
+MAX_DEPTH = 5
+MAX_NODES = 150
+MAX_REMOTE_CALLS = 8
+MAX_TEXT = 48000
+MAX_IMAGES = 30
+MAX_ARTICLES = 24
+QUICK_TAG = re.compile(r"[#＃][ \t\u3000]*快讯[ \t\u3000]*[#＃]")
+_UNSUPPORTED = {"video", "record", "file"}
+
+
+class ForwardContentError(RuntimeError):
+    """A quoted message could not be read reliably as a merged forward."""
+
+
+@dataclass(frozen=True)
+class ImageRef:
+    ref: str
+    url: str = ""
+    file: str = ""
+    file_id: str = ""
+    path: str = ""
+    name: str = ""
+
+    def fingerprint(self) -> str:
+        """Stable-enough source identity for a forwarded image."""
+        return self.file_id or self.file or self.name or self.path or self.ref
+
+
+@dataclass(frozen=True)
+class TextBlock:
+    text: str
+
+
+@dataclass(frozen=True)
+class ImageBlock:
+    image: ImageRef
+
+
+Block = TextBlock | ImageBlock
+
+
+@dataclass(frozen=True)
+class SourceArticle:
+    ordinal: int
+    title: str
+    blocks: tuple[Block, ...]
+
+    @property
+    def plain_text(self) -> str:
+        return "\n".join(block.text for block in self.blocks if isinstance(block, TextBlock))
+
+    @property
+    def images(self) -> tuple[ImageRef, ...]:
+        return tuple(block.image for block in self.blocks if isinstance(block, ImageBlock))
+
+
+@dataclass(frozen=True)
+class ArticleProblem:
+    ordinal: int
+    title: str
+    reason: str
+
+
+@dataclass
+class Extraction:
+    articles: list[SourceArticle] = field(default_factory=list)
+    problems: list[ArticleProblem] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    fingerprint: str = ""
+    limit_exceeded: bool = False
+
+
+@dataclass
+class _Event:
+    kind: str
+    value: object
+
+
+@dataclass
+class _Collector:
+    events: list[_Event] = field(default_factory=list)
+    nodes: int = 0
+    remote_calls: int = 0
+    text_chars: int = 0
+    images: int = 0
+    complete: bool = True
+    saw_forward: bool = False
+
+    def add_text(self, text: str) -> None:
+        if not text:
+            return
+        if self.text_chars + len(text) > MAX_TEXT:
+            self.complete = False
+            return
+        self.text_chars += len(text)
+        self.events.append(_Event("text", text))
+
+    def add_image(self, segment: dict) -> None:
+        if self.images >= MAX_IMAGES:
+            self.complete = False
+            return
+        data = segment.get("data") if isinstance(segment.get("data"), dict) else {}
+        self.images += 1
+        self.events.append(_Event("image", ImageRef(
+            ref=str(self.images),
+            url=str(data.get("url") or ""),
+            file=str(data.get("file") or ""),
+            file_id=str(data.get("file_id") or data.get("file_unique") or ""),
+            path=str(data.get("path") or ""),
+            name=str(data.get("name") or ""),
+        )))
+
+
+def _response_data(response: object) -> object | None:
+    if not isinstance(response, dict):
+        return None
+    if response.get("status") != "ok" or response.get("retcode") != 0:
+        return None
+    return response.get("data")
+
+
+def _source_segments(source: dict) -> list[dict]:
+    message = source.get("content")
+    if message is None:
+        message = source.get("message")
+    if isinstance(message, list):
+        return message
+    return message_segments(message, source.get("raw_message", ""))
+
+
+async def _expand_segments(api, segments: list[dict], *, depth: int, ancestors: frozenset[str], collector: _Collector) -> None:
+    for segment in segments:
+        if not isinstance(segment, dict):
+            continue
+        kind = str(segment.get("type") or "").lower()
+        data = segment.get("data") if isinstance(segment.get("data"), dict) else {}
+        if kind == "text":
+            collector.add_text(str(data.get("text") or ""))
+            continue
+        if kind == "image":
+            collector.add_image(segment)
+            continue
+        if kind in _UNSUPPORTED:
+            collector.events.append(_Event("unsupported", kind))
+            continue
+        if kind != "forward":
+            continue
+        collector.saw_forward = True
+        fid = str(data.get("id") or data.get("message_id") or "")
+        if depth >= MAX_DEPTH or (fid and fid in ancestors):
+            collector.complete = False
+            continue
+        nodes = data.get("content")
+        if not isinstance(nodes, list) or not nodes:
+            if not fid or collector.remote_calls >= MAX_REMOTE_CALLS:
+                collector.complete = False
+                continue
+            collector.remote_calls += 1
+            response = await api.call("get_forward_msg", {"message_id": fid}, timeout=6)
+            payload = _response_data(response)
+            nodes = payload.get("messages") if isinstance(payload, dict) else payload
+        if not isinstance(nodes, list) or not nodes:
+            collector.complete = False
+            continue
+        for node in nodes:
+            if collector.nodes >= MAX_NODES:
+                collector.complete = False
+                break
+            collector.nodes += 1
+            if not isinstance(node, dict):
+                collector.complete = False
+                continue
+            inner = node.get("data") if str(node.get("type") or "").lower() == "node" else node
+            if not isinstance(inner, dict) or not any(key in inner for key in ("content", "message", "raw_message")):
+                collector.complete = False
+                continue
+            await _expand_segments(
+                api, _source_segments(inner), depth=depth + 1,
+                ancestors=ancestors | ({fid} if fid else set()), collector=collector,
+            )
+            if not collector.complete:
+                return
+
+
+async def collect_quoted_forward(api, quoted_id: str | int) -> tuple[list[_Event], bool, str]:
+    """Resolve the quoted message, then read all nested merged-forward nodes in order."""
+    lookup_id = request_message_id(quoted_id) or quoted_id
+    response = await api.call("get_msg", {"message_id": lookup_id}, timeout=10)
+    data = _response_data(response)
+    if not isinstance(data, dict):
+        raise ForwardContentError("无法读取被引用的消息")
+    segments = message_segments(data.get("message"), data.get("raw_message", ""))
+    collector = _Collector()
+    forwards = [segment for segment in segments if isinstance(segment, dict)
+                and str(segment.get("type") or "").lower() == "forward"]
+    if not forwards:
+        raise ForwardContentError("被引用的消息不是合并转发")
+    for segment in forwards:
+        await _expand_segments(
+            api, [segment], depth=0, ancestors=frozenset(), collector=collector,
+        )
+    if not collector.complete:
+        raise ForwardContentError("合并转发读取不完整或内容超出处理上限")
+    identity = []
+    for event in collector.events:
+        if event.kind == "text":
+            identity.append(["text", str(event.value)])
+        elif event.kind == "image":
+            identity.append(["image", event.value.fingerprint()])
+        else:
+            identity.append([event.kind, str(event.value)])
+    fingerprint = hashlib.sha256(
+        json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return collector.events, True, fingerprint
+
+
+@dataclass
+class _ArticleBuilder:
+    ordinal: int
+    entries: list[tuple[str, object]] = field(default_factory=list)
+    unsupported: list[str] = field(default_factory=list)
+
+    def add_text(self, text: str) -> None:
+        if text:
+            self.entries.append(("text", text))
+
+    def add_image(self, image: ImageRef) -> None:
+        self.entries.append(("image", image))
+
+    def finish(self) -> tuple[SourceArticle | None, ArticleProblem | None]:
+        title = ""
+        for index, (kind, value) in enumerate(self.entries):
+            if kind == "text" and str(value).strip():
+                raw = str(value).replace("\r\n", "\n").replace("\r", "\n").lstrip()
+                if raw.startswith("【"):
+                    close = raw.find("】", 1)
+                    if close > 1:
+                        title = raw[1:close].strip()
+                        remainder = raw[close + 1:]
+                    else:
+                        return None, ArticleProblem(self.ordinal, "", "标题格式不完整")
+                else:
+                    first, sep, remainder = raw.partition("\n")
+                    title = first.strip()
+                    remainder = remainder if sep else ""
+                self.entries[index] = ("text", remainder)
+                break
+        if not title:
+            return None, ArticleProblem(self.ordinal, "", "缺少可识别的标题")
+        if self.unsupported:
+            return None, ArticleProblem(self.ordinal, title, "包含暂不支持的视频、语音或文件，请修改后重试")
+        blocks: list[Block] = []
+        for kind, value in self.entries:
+            if kind == "image":
+                blocks.append(ImageBlock(value))
+                continue
+            lines = str(value).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            for line in lines:
+                paragraph = line.strip()
+                if paragraph:
+                    blocks.append(TextBlock(paragraph))
+        if not any(isinstance(block, TextBlock) for block in blocks):
+            return None, ArticleProblem(self.ordinal, title, "正文为空")
+        return SourceArticle(self.ordinal, title, tuple(blocks)), None
+
+
+def parse_articles(events: list[_Event]) -> Extraction:
+    """Each quick-news tag starts one article; all following text/images belong to it."""
+    builders: list[_ArticleBuilder] = []
+    current: _ArticleBuilder | None = None
+    orphan_images = 0
+    limit_exceeded = False
+    for event in events:
+        if limit_exceeded:
+            break
+        if event.kind == "text":
+            value = str(event.value)
+            position = 0
+            for match in QUICK_TAG.finditer(value):
+                if current is not None:
+                    current.add_text(value[position:match.start()])
+                current = _ArticleBuilder(len(builders) + 1)
+                if len(builders) >= MAX_ARTICLES:
+                    limit_exceeded = True
+                    current = None
+                    break
+                builders.append(current)
+                position = match.end()
+            if current is not None and position < len(value):
+                current.add_text(value[position:])
+        elif event.kind == "image":
+            if current is not None:
+                current.add_image(event.value)
+            else:
+                orphan_images += 1
+        elif event.kind == "unsupported":
+            if current is not None and str(event.value) not in current.unsupported:
+                current.unsupported.append(str(event.value))
+    extraction = Extraction(limit_exceeded=limit_exceeded)
+    if limit_exceeded:
+        extraction.warnings.append(f"本次最多处理 {MAX_ARTICLES} 条快讯，后续内容未处理")
+    if orphan_images:
+        extraction.warnings.append(f"有 {orphan_images} 张图片不在任何快讯范围内，未写入草稿")
+    for builder in builders:
+        article, problem = builder.finish()
+        if article is not None:
+            extraction.articles.append(article)
+        elif problem is not None:
+            extraction.problems.append(problem)
+    return extraction

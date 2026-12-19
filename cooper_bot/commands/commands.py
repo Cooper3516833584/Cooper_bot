@@ -36,6 +36,7 @@ from cooper_bot.modules.memory.models import CapturedInput, MemoryIdentity
 from cooper_bot.commands.memory_commands import handle_memory_command
 from cooper_bot.commands.kick_commands import handle_kick_command
 from cooper_bot.modules.ai.message_context import extract_reply_message_id, has_reply_segment, message_id as context_message_id
+from cooper_bot.modules.wechat_mp.command import parse_wechat_command
 from cooper_bot.modules.ai.quote_context import message_allowed, resolve_quote_for_aichat
 from cooper_bot.modules.ai.chat_reply import mentioned_users, recent_context
 from cooper_bot.core.config import (
@@ -4553,6 +4554,7 @@ async def _handle_explicit_command(
             lines.append("/signin HH:MM  创建签到任务（群内创建，私聊发教室时间牌照片）")
             lines.append("/memory help  查看记忆管理用法（个人权限 2 级及以上）")
             lines.append("/kick on|off|status  开启/关闭/查看本群反广告审核（仅群聊，个人权限 2 级及以上）")
+            lines.append("/wechat  引用合并转发快讯，生成公众号草稿（个人权限 2 级及以上）")
         if ctx.level >= 3:
             lines.extend([
                 "",
@@ -5090,6 +5092,7 @@ async def dispatch(
     vision_skill=None,
     calendar_service=None,
     moderation=None,
+    wechat_drafts=None,
 ):
     replay = evt.get("_qq_replayed")
     if replay:
@@ -5143,6 +5146,16 @@ async def dispatch(
         return
     # 记录 IN（只有最终 log_out 才会落盘）
     logsvc.log_in(ctx, raw_text or "[image]")
+    wechat_args = parse_wechat_command(evt, raw_text)
+    if wechat_args is not None:
+        if wechat_drafts is None:
+            await reply(api, ctx, "公众号快讯功能未启用或配置不完整。", logsvc)
+        else:
+            await wechat_drafts.handle_command(
+                api, ctx, evt, wechat_args,
+                reply=reply, logsvc=logsvc,
+            )
+        return
     if await _handle_consecutive_reply(api, ctx, evt, raw_text, logsvc, state):
         return
     non_ai_remembered = False

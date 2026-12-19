@@ -19,6 +19,7 @@ _EXPLICIT_COMMAND_NAMES = frozenset({
     "ping",
     "signin",
     "whoami",
+    "wechat",
 })
 
 

@@ -1,0 +1,271 @@
+from __future__ import annotations
+
+from io import BytesIO
+import json
+from types import SimpleNamespace
+
+from PIL import Image
+import pytest
+
+from cooper_bot.modules.wechat_mp.api import WeChatOutcomeUnknown
+from cooper_bot.modules.wechat_mp.editor import EditedArticle, UnsafeEditError
+from cooper_bot.modules.wechat_mp.media import MediaError
+from cooper_bot.modules.wechat_mp.service import (
+    COVER_FILENAME, TAIL_FILENAMES, UNKNOWN_DRAFT_TEXT, WeChatDraftService,
+)
+
+
+def ok(data):
+    return {"status": "ok", "retcode": 0, "data": data}
+
+
+def image_bytes():
+    buffer = BytesIO()
+    Image.new("RGB", (40, 30), (30, 90, 180)).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+def make_assets(tmp_path):
+    asset_dir = tmp_path / "assets"
+    asset_dir.mkdir(parents=True)
+    for name in (COVER_FILENAME, *TAIL_FILENAMES.values()):
+        (asset_dir / name).write_bytes(image_bytes())
+    return asset_dir
+
+
+def response_for(parts):
+    return {"status": "ok", "retcode": 0, "data": {"messages": [{"data": {"content": parts}, "type": "node"}]}}
+
+
+class FakeAPI:
+    app_id = "wx-test"
+
+    def __init__(self, messages=None):
+        self.messages = messages or [
+            {"type": "text", "data": {"text": "#快讯# 【第一篇】\n第一篇正文。\n\n第二段。"}},
+            {"type": "text", "data": {"text": "#快讯# 【第二篇】\n第二篇正文。"}},
+        ]
+        self.calls = []
+        self.images = []
+        self.drafts = []
+        self.cover_uploads = 0
+        self.closed = False
+        self.add_error = None
+
+    async def call(self, action, params, timeout=8.0):
+        self.calls.append((action, params))
+        if action == "get_msg":
+            return ok({"message": [{"type": "forward", "data": {"id": "forward-1"}}]})
+        if action == "get_forward_msg":
+            return response_for(self.messages)
+        return None
+
+    async def upload_permanent_image(self, data, filename, content_type):
+        self.cover_uploads += 1
+        return "cover-media"
+
+    async def upload_image(self, data, filename, content_type):
+        self.images.append((len(data), filename, content_type))
+        return f"https://mmbiz.qpic.cn/body-{len(self.images)}"
+
+    async def add_draft(self, article):
+        self.calls.append(("draft/add", article))
+        self.drafts.append(article)
+        if isinstance(self.add_error, Exception):
+            raise self.add_error
+        return f"draft-{len(self.drafts)}"
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeEditor:
+    def __init__(self):
+        self.calls = []
+
+    def edit(self, article):
+        self.calls.append(article.title)
+        if article.title == "长标题":
+            return EditedArticle("一" * 40, article.blocks, "摘要。", "blue", False)
+        if article.title == "危险修改":
+            raise UnsafeEditError("no")
+        tail = "yellow" if article.title == "第二篇" else "blue"
+        return EditedArticle(article.title, article.blocks, f"{article.title}摘要。", tail, False)
+
+
+class FakeReader:
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.refs = []
+
+    async def read(self, api, image):
+        self.refs.append(image.ref)
+        if self.fail:
+            raise MediaError("无法取得配图")
+        return image_bytes()
+
+
+def make_service(tmp_path, api=None, reader=None, editor=None, max_jobs=500):
+    api = api or FakeAPI()
+    log = SimpleNamespace(info=lambda *_: None, warning=lambda *_: None)
+    service = WeChatDraftService(
+        log, gateway=SimpleNamespace(), api=api, asset_dir=make_assets(tmp_path),
+        state_path=tmp_path / "state" / "state.json", reader=reader or FakeReader(),
+        editor=editor or FakeEditor(), max_state_jobs=max_jobs,
+    )
+    return service, api
+
+
+def command_event(text="/wechat"):
+    return {
+        "post_type": "message", "message_type": "group", "message_id": "m1", "self_id": 2,
+        "group_id": 90, "user_id": 8,
+        "message": [
+            {"type": "reply", "data": {"id": "root"}},
+            {"type": "at", "data": {"qq": "2"}},
+            {"type": "text", "data": {"text": text}},
+        ],
+    }
+
+
+def context(level=2):
+    return SimpleNamespace(scene="group", group_id=90, user_id=8, nickname="tester", card="", level=level)
+
+
+class Recorder:
+    def __init__(self):
+        self.messages = []
+
+    async def __call__(self, api, ctx, text, logsvc):
+        self.messages.append(text)
+
+
+@pytest.mark.asyncio
+async def test_draft_per_article_styles_assets_cover_reuse_and_idempotent_replay(tmp_path):
+    service, api = make_service(tmp_path)
+    reply = Recorder()
+    await service.handle_command(api, context(), command_event(), "", reply=reply,
+                                 logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
+    await service.wait_idle()
+    assert reply.messages[0] == "已收到，正在处理公众号快讯。"
+    assert len(api.drafts) == 2
+    first, second = api.drafts
+    assert first["title"] == "快讯 | 第一篇" and second["title"] == "快讯 | 第二篇"
+    assert all(item["author"] == "喻家山下" and item["thumb_media_id"] == "cover-media" for item in api.drafts)
+    assert "font-size:17px" in first["content"] and "color:#000000" in first["content"]
+    assert "font-size:14px" in first["content"] and "color:#b2b2b2" in first["content"]
+    assert "编辑：" in first["content"] and api.images
+    assert "已生成公众号草稿，草稿ID：draft-1" in reply.messages[-1]
+    assert "draft-2" in reply.messages[-1]
+    assert api.cover_uploads == 1
+    state_text = (tmp_path / "state" / "state.json").read_text(encoding="utf-8")
+    assert "第一篇正文" not in state_text and "draft-1" in state_text
+
+    added = len(api.drafts)
+    await service.handle_command(api, context(), command_event(), "", reply=reply,
+                                 logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
+    await service.wait_idle()
+    assert len(api.drafts) == added
+    assert "此前已生成公众号草稿，草稿ID：draft-1" in reply.messages[-1]
+    assert "此前已生成公众号草稿，草稿ID：draft-2" in reply.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_unknown_draft_is_never_retried_after_repeated_command(tmp_path):
+    class UnknownAPI(FakeAPI):
+        def __init__(self):
+            super().__init__(messages=[{"type": "text", "data": {"text": "#快讯# 【唯一一篇】\n正文。"}}])
+
+        async def add_draft(self, article):
+            self.drafts.append(article)
+            self.add_error = WeChatOutcomeUnknown("draft_add", "timeout")
+            raise self.add_error
+
+    api = UnknownAPI()
+    service, _ = make_service(tmp_path, api=api)
+    reply = Recorder()
+    for _ in range(2):
+        await service.handle_command(api, context(), command_event(), "", reply=reply,
+                                     logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
+        await service.wait_idle()
+    assert len(api.drafts) == 1
+    assert UNKNOWN_DRAFT_TEXT in reply.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_partial_failure_does_not_block_other_article_and_only_retries_failed(tmp_path):
+    api = FakeAPI(messages=[
+        {"type": "text", "data": {"text": "#快讯# 【长标题】\n正文。"}},
+        {"type": "text", "data": {"text": "#快讯# 【正常】\n正文。"}},
+    ])
+    service, _ = make_service(tmp_path, api=api)
+    reply = Recorder()
+    await service.handle_command(api, context(), command_event(), "", reply=reply,
+                                 logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
+    await service.wait_idle()
+    assert len(api.drafts) == 1 and api.drafts[0]["title"] == "快讯 | 正常"
+    assert "标题超过 32 字" in reply.messages[-1]
+    await service.handle_command(api, context(), command_event(), "", reply=reply,
+                                 logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
+    await service.wait_idle()
+    assert len(api.drafts) == 1
+    assert "此前已生成公众号草稿" in reply.messages[-1]
+    assert "标题超过 32 字" in reply.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_missing_image_and_unsafe_edit_create_no_draft(tmp_path):
+    api = FakeAPI(messages=[{"type": "text", "data": {"text": "#快讯# 【危险修改】\n正文。"}}])
+    service, _ = make_service(tmp_path, api=api)
+    reply = Recorder()
+    await service.handle_command(api, context(), command_event(), "", reply=reply,
+                                 logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
+    await service.wait_idle()
+    assert not api.drafts and "已拒绝本篇" in reply.messages[-1]
+
+    api2 = FakeAPI(messages=[{"type": "text", "data": {"text": "#快讯# 【有图】\n正文。"}},
+                             {"type": "image", "data": {"url": "https://img/1"}}])
+    service2, _ = make_service(tmp_path / "b", api=api2, reader=FakeReader(fail=True))
+    reply2 = Recorder()
+    await service2.handle_command(api2, context(), command_event(), "", reply=reply2,
+                                  logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
+    await service2.wait_idle()
+    assert not api2.drafts and "无法取得配图" in reply2.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_inline_image_is_uploaded_and_placed_before_editor_and_tail(tmp_path):
+    api = FakeAPI(messages=[
+        {"type": "text", "data": {"text": "#快讯# 【图文】\n第一段。"}},
+        {"type": "image", "data": {"url": "https://img/1", "name": "photo.jpg"}},
+    ])
+    service, _ = make_service(tmp_path, api=api)
+    reply = Recorder()
+    await service.handle_command(api, context(), command_event(), "", reply=reply,
+                                 logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
+    await service.wait_idle()
+    assert len(api.drafts) == 1
+    content = api.drafts[0]["content"]
+    assert "第一段。" in content and "编辑：" in content
+    assert content.index("第一段。") < content.index("https://mmbiz.qpic.cn/body-1") < content.index("编辑：")
+    assert content.index("编辑：") < content.index("https://mmbiz.qpic.cn/body-2")
+    assert len(api.images) == 2
+
+
+@pytest.mark.asyncio
+async def test_permission_usage_no_tag_and_disabled_path_never_schedule(tmp_path):
+    service, api = make_service(tmp_path)
+    reply = Recorder()
+    log = SimpleNamespace(log=SimpleNamespace(info=lambda *_: None))
+    await service.handle_command(api, context(level=1), command_event(), "", reply=reply, logsvc=log)
+    assert "权限不足" in reply.messages[-1] and not api.calls
+    await service.handle_command(api, context(), command_event(), "extra", reply=reply, logsvc=log)
+    assert "用法" in reply.messages[-1] and not api.calls
+    await service.handle_command(api, context(), {"message": []}, "", reply=reply, logsvc=log)
+    assert "用法" in reply.messages[-1]
+
+    no_tag = FakeAPI(messages=[{"type": "text", "data": {"text": "普通闲聊，没有标签"}}])
+    service2, _ = make_service(tmp_path / "b", api=no_tag)
+    await service2.handle_command(no_tag, context(), command_event(), "", reply=reply, logsvc=log)
+    await service2.wait_idle()
+    assert "没有找到" in reply.messages[-1] and not no_tag.drafts
