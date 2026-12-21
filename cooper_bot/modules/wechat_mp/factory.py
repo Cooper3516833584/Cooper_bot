@@ -21,7 +21,7 @@ def _load_credentials(path) -> tuple[str, str] | None:
     return app_id.strip(), app_secret.strip()
 
 
-def create_wechat_draft_service(log, gateway):
+def create_wechat_draft_service(log, gateway, *, allowed_group_ids):
     if not config.WECHAT_DRAFT_ENABLED:
         return None
     credentials = _load_credentials(config.WECHAT_DRAFT_CREDENTIALS_PATH)
@@ -34,6 +34,7 @@ def create_wechat_draft_service(log, gateway):
             log, gateway=gateway, api=api,
             asset_dir=config.WECHAT_DRAFT_ASSET_DIR,
             state_path=config.WECHAT_DRAFT_STATE_PATH,
+            allowed_group_ids=allowed_group_ids,
         )
     except (OSError, ValueError) as exc:
         log.warning(f"公众号快讯服务初始化失败 ({type(exc).__name__})")

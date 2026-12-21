@@ -7,7 +7,7 @@ from cooper_bot.modules.ai.message_context import message_segments
 
 
 _COMMAND = re.compile(r"^[/／]\s*([^\s]+)(?:\s+(.*))?$", re.S)
-WECHAT_USAGE = "用法：引用一条包含 #快讯# 的合并转发，然后发送 /wechat。"
+WECHAT_USAGE = "用法：引用带 #快讯# 的消息或合并转发，然后发送 /wechat。"
 
 
 def parse_wechat_command(evt: dict, fallback_text: str = "") -> str | None:

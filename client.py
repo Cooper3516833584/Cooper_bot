@@ -286,7 +286,7 @@ async def run_forever():
         except (OSError, ValueError) as exc:
             log.warning(f"媒体群稿件规则读取失败 ({type(exc).__name__})")
     context_cleanup = asyncio.create_task(history_service.store.cleanup_loop(log))
-    wechat_drafts = create_wechat_draft_service(log, aisvc.gateway)
+    wechat_drafts = create_wechat_draft_service(log, aisvc.gateway, allowed_group_ids=manuscript_reviews)
     try:
         # Kimi CLI 的 WebSearch 需要一个搜索服务端点；失败只记日志，不影响其他功能。
         search_bridge = start_kimi_search_bridge(log)

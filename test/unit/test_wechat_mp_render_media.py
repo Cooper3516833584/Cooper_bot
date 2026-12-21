@@ -2,20 +2,24 @@ from __future__ import annotations
 
 from io import BytesIO
 import random
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, call
 
 from PIL import Image
 import pytest
 
 from cooper_bot.modules.wechat_mp.content import ImageBlock, ImageRef, TextBlock
 from cooper_bot.modules.wechat_mp.editor import AUTHOR, EditedArticle
-from cooper_bot.modules.wechat_mp.media import MediaError, WECHAT_UPLOAD_BYTES, prepare_image
+from cooper_bot.modules.wechat_mp import media
+from cooper_bot.modules.wechat_mp.media import MediaError, QQImageReader, WECHAT_UPLOAD_BYTES, prepare_image
 from cooper_bot.modules.wechat_mp.render import (
     RenderError, draft_article, final_title, render_article,
 )
 
 
-def edited(*blocks, tail="blue"):
-    return EditedArticle("测试标题", tuple(blocks), "校园活动今日举行。", tail, False)
+def edited(*blocks, tail="blue", editors=(), source=""):
+    return EditedArticle("测试标题", tuple(blocks), "校园活动今日举行。", tail, False,
+                         editors=editors, source=source)
 
 
 def test_render_inline_styles_order_escaping_and_margins():
@@ -28,12 +32,19 @@ def test_render_inline_styles_order_escaping_and_margins():
     assert "font-size:17px" in html and "color:#000000" in html
     assert "font-size:14px" in html and "color:#b2b2b2" in html
     assert "margin:0 0 30px" in html
-    assert "编辑：" in html
+    assert 'text-align:center;font-size:14px;line-height:1.6;color:#b2b2b2;">编辑：' in html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
     assert "https://mmbiz.qpic.cn/a?x=1&amp;y=2" in html
     assert html.index("第一段") < html.index("<img") < html.index("第二段") < html.index("编辑：") < html.rindex("<img")
     assert "测试标题" not in html and "快讯 |" not in html
     assert html.endswith("</section>") and html.rstrip().endswith("</section>")
+
+
+def test_render_source_below_editor_with_same_centered_style():
+    article = edited(TextBlock("活动举行。"), editors=("甲&乙",), source="学校<官网>")
+    html = render_article(article, {}, "https://mmbiz.qpic.cn/tail")
+    assert 'text-align:center;font-size:14px;line-height:1.6;color:#b2b2b2;">编辑：甲&amp;乙<br />来源：学校&lt;官网&gt;</p>' in html
+    assert html.index("活动举行。") < html.index("编辑：") < html.index("来源：") < html.index("<img")
 
 
 def test_title_prefix_and_length_limit():
@@ -42,8 +53,27 @@ def test_title_prefix_and_length_limit():
     assert len(title) == 32
     payload = draft_article(title, "摘要。", "<p>正文</p>", "cover-media")
     assert payload["title"] == title
+    assert final_title("一" * 28) == "快讯 | " + "一" * 26 + "…"
     with pytest.raises(RenderError):
-        final_title("一" * 28)
+        draft_article("快讯 | " + "一" * 28, "摘要。", "<p>正文</p>", "cover-media")
+
+
+@pytest.mark.asyncio
+async def test_qq_reader_refreshes_expired_group_image_or_uses_napcat(monkeypatch):
+    old = "https://gchat.qpic.cn/download?fileid=example&rkey=expired"
+    fresh = "https://gchat.qpic.cn/download?fileid=example&rkey=fresh"
+    cache = "https://img.example.invalid/cached"
+    reader = QQImageReader()
+    api = SimpleNamespace(call=AsyncMock(return_value={"status": "ok", "retcode": 0, "data": {"url": cache}}))
+    refresh = AsyncMock(return_value=fresh)
+    monkeypatch.setattr(media, "_refresh_qq_group_image_url", refresh)
+    fetch = AsyncMock(side_effect=[MediaError("过期"), MediaError("下载失败"), b"image"])
+    monkeypatch.setattr(reader, "_fetch", fetch)
+
+    assert await reader.read(api, ImageRef("1", url=old, file="pic")) == b"image"
+    refresh.assert_awaited_once_with(api, old)
+    api.call.assert_awaited_once_with("get_image", {"file": "pic"}, timeout=20.0)
+    assert fetch.await_args_list == [call(old), call(fresh), call(cache)]
 
 
 def test_draft_payload_has_fixed_author_and_only_expected_fields():

@@ -4554,7 +4554,7 @@ async def _handle_explicit_command(
             lines.append("/signin HH:MM  创建签到任务（群内创建，私聊发教室时间牌照片）")
             lines.append("/memory help  查看记忆管理用法（个人权限 2 级及以上）")
             lines.append("/kick on|off|status  开启/关闭/查看本群反广告审核（仅群聊，个人权限 2 级及以上）")
-            lines.append("/wechat  引用合并转发快讯，生成公众号草稿（个人权限 2 级及以上）")
+            lines.append("/wechat  引用带 #快讯# 的消息或合并转发，生成公众号草稿（个人权限 2 级及以上）")
         if ctx.level >= 3:
             lines.extend([
                 "",

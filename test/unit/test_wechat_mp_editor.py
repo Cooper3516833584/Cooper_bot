@@ -5,7 +5,7 @@ import json
 import pytest
 
 from cooper_bot.modules.wechat_mp.content import ImageBlock, ImageRef, SourceArticle, TextBlock
-from cooper_bot.modules.wechat_mp.editor import ArticleEditor, UnsafeEditError
+from cooper_bot.modules.wechat_mp.editor import ArticleEditor
 
 
 def article(*paragraphs, with_image=False):
@@ -45,10 +45,12 @@ def test_minimal_edit_is_applied_and_image_block_stays_in_place():
     assert gateway.calls[0][1]["temperature"] == 0.15
 
 
-def test_number_change_is_fatal_not_silently_retried():
+def test_number_change_keeps_original_body_and_reports_fallback():
     gateway = Gateway(proposal(replacements=[{"id": 0, "before": "12月14日", "after": "12月15日", "kind": "typo"}]))
-    with pytest.raises(UnsafeEditError):
-        ArticleEditor(gateway).edit(article("12月14日，活动举行。"))
+    original = article("12月14日，活动举行。")
+    edited = ArticleEditor(gateway).edit(original)
+    assert edited.blocks == original.blocks and not edited.was_edited
+    assert "保留原文" in edited.warnings[0]
     assert len(gateway.calls) == 1
 
 
@@ -107,3 +109,28 @@ def test_no_edits_is_allowed_and_model_digest_is_kept():
     assert not edited.was_edited
     assert edited.digest == "校园活动于今日举行。"
     assert edited.tail_theme == "blue"
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_model_byline_moves_exact_original_to_structured_fields(inline):
+    original = "（喻家山下编辑甲、乙综合学校官网）"
+    body = "活动在校内（主校区）举行。"
+    proposal_with_credit = proposal(byline={"original": original, "editors": ["甲", "乙"], "source": "学校官网"})
+    source_article = article(body + original, with_image=True) if inline else article(body, original, with_image=True)
+    edited = ArticleEditor(Gateway(proposal_with_credit)).edit(source_article)
+    assert edited.blocks[0] == TextBlock(body) and isinstance(edited.blocks[1], ImageBlock)
+    assert len(edited.blocks) == 2
+    assert edited.editors == ("甲", "乙") and edited.source == "学校官网"
+
+
+@pytest.mark.parametrize("byline", [
+    None,
+    {"original": "（喻家山下编辑甲）", "editors": ["乙"], "source": ""},
+    {"original": "（喻家山下编辑甲）", "editors": ["甲"], "source": "学校官网"},
+    {"original": "喻家山下编辑甲", "editors": ["甲"], "source": ""},
+])
+def test_missing_or_unverifiable_model_byline_leaves_original_blocks(byline):
+    original = article("活动举行。", "（喻家山下编辑甲）")
+    edited = ArticleEditor(Gateway(proposal(byline=byline))).edit(original)
+    assert edited.blocks == original.blocks
+    assert edited.editors == () and edited.source == ""

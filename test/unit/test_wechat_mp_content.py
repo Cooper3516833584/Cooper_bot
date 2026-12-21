@@ -90,6 +90,24 @@ async def test_fully_quoted_forward_without_text_still_proves_forward():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body,title", [
+    ("今日气温回升\n今日气温回升，路面易滑。\n（喻家山下编辑甲）", "今日气温回升"),
+    ("今日气温回升，路面易滑。\n（喻家山下编辑甲）", "今日气温回升"),
+    ("今日气温回升，路面易滑！\n（喻家山下编辑甲）", "今日气温回升"),
+])
+async def test_quotes_direct_news_and_keeps_the_complete_body(body, title):
+    api = Api({("get_msg", "m"): ok({"message": [text(f"#快讯# {body}"), image("https://img/1")]})})
+    events, _, _ = await collect_quoted_forward(api, "m")
+    result = parse_articles(events)
+    assert not result.problems
+    article, = result.articles
+    assert article.title == title
+    assert article.plain_text == "\n".join(body.splitlines()[-2:])
+    assert [item.url for item in article.images] == ["https://img/1"]
+    assert api.calls == [("get_msg", {"message_id": "m"})]
+
+
+@pytest.mark.asyncio
 async def test_missing_title_unsupported_attachment_and_orphan_image_are_reported_by_item():
     stream = [
         image("https://img/orphan"), text(

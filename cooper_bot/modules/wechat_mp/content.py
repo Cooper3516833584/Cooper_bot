@@ -1,4 +1,4 @@
-"""Read quoted forwards and split tagged quick-news items without rewriting them."""
+"""Read quoted submissions and split tagged quick-news items without rewriting them."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -16,6 +16,8 @@ MAX_TEXT = 48000
 MAX_IMAGES = 30
 MAX_ARTICLES = 24
 QUICK_TAG = re.compile(r"[#＃][ \t\u3000]*快讯[ \t\u3000]*[#＃]")
+_BYLINE = re.compile(r"^(?:[（(]\s*喻家山下编辑|今日编辑[：:])")
+_BODY_TITLE_BREAK = re.compile(r"[，。！？；,!?;]")
 _UNSUPPORTED = {"video", "record", "file"}
 
 
@@ -194,7 +196,7 @@ async def _expand_segments(api, segments: list[dict], *, depth: int, ancestors: 
 
 
 async def collect_quoted_forward(api, quoted_id: str | int) -> tuple[list[_Event], bool, str]:
-    """Resolve the quoted message, then read all nested merged-forward nodes in order."""
+    """Read a tagged message or all nodes in its merged forward in order."""
     lookup_id = request_message_id(quoted_id) or quoted_id
     response = await api.call("get_msg", {"message_id": lookup_id}, timeout=10)
     data = _response_data(response)
@@ -204,14 +206,11 @@ async def collect_quoted_forward(api, quoted_id: str | int) -> tuple[list[_Event
     collector = _Collector()
     forwards = [segment for segment in segments if isinstance(segment, dict)
                 and str(segment.get("type") or "").lower() == "forward"]
-    if not forwards:
-        raise ForwardContentError("被引用的消息不是合并转发")
-    for segment in forwards:
-        await _expand_segments(
-            api, [segment], depth=0, ancestors=frozenset(), collector=collector,
-        )
+    await _expand_segments(api, forwards or segments, depth=0, ancestors=frozenset(), collector=collector)
     if not collector.complete:
-        raise ForwardContentError("合并转发读取不完整或内容超出处理上限")
+        raise ForwardContentError("引用内容读取不完整或超出处理上限")
+    if not forwards and not any(event.kind == "text" and QUICK_TAG.search(event.value) for event in collector.events):
+        raise ForwardContentError("请引用带 #快讯# 的消息或合并转发")
     identity = []
     for event in collector.events:
         if event.kind == "text":
@@ -252,9 +251,19 @@ class _ArticleBuilder:
                     else:
                         return None, ArticleProblem(self.ordinal, "", "标题格式不完整")
                 else:
-                    first, sep, remainder = raw.partition("\n")
+                    first, _, remainder = raw.partition("\n")
                     title = first.strip()
-                    remainder = remainder if sep else ""
+                    ending = title.rstrip("”’」』）】\"'")
+                    following = [remainder, *(str(entry) for kind, entry in self.entries[index + 1:] if kind == "text")]
+                    if ending.endswith("。") or (
+                        ending.endswith(("！", "？", "!", "?"))
+                        and not any(
+                            line.strip() and not _BYLINE.match(line.strip())
+                            for text in following for line in text.splitlines()
+                        )
+                    ):
+                        title = _BODY_TITLE_BREAK.split(title, maxsplit=1)[0].strip() or title
+                        remainder = raw
                 self.entries[index] = ("text", remainder)
                 break
         if not title:

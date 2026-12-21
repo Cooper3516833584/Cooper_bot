@@ -26,9 +26,14 @@ _SYSTEM = """你是校园媒体的快讯校对编辑。用户给出的是待排�
 - 宁可少改，读着自然即可。不要输出解释。
 只返回 JSON 对象：
 {"replacements":[{"id":0,"before":"原文中唯一的一段","after":"最小修改后","kind":"typo|punctuation|redundancy|sentence"}],
+ "byline":{"original":"稿末完整署名原文","editors":["编辑昵称"],"source":"实际信源"},
  "digest":"根据正文写的简短事实摘要，不加标题，不超过100字","tail":"green|blue|yellow"}
 replacements 可以为空数组。before 必须是对应 id 段落中的逐字原文，只改确有必要的一小处；
-每段可有多条替换，但不要整段重写。digest 不得添加原文之外的事实。
+每段可有多条替换，但不要整段重写。不要校对或改写署名，摘要也不含署名。digest 不得添加原文之外的事实。
+仅当正文最后一个文字段的末尾有明确的编辑署名时填写 byline。original 必须逐字引用完整署名，包括原有括号；不能包含同段正文。
+editors 按原顺序逐人列出原文昵称，source 只写实际信源原文，无信源填空字符串。
+例如「（喻家山下编辑甲、乙综合学校官网）」拆为 editors=["甲","乙"]、source="学校官网"。
+普通括号、无明确署名，或有其他无法保留的署名角色时，byline 必须为 null；不猜昵称或信源。
 tail 按内容气质三选一：green 平和、成长、生活、环保、健康类；blue 严肃、通知、学术、科技、财经类；yellow 文化、活动、人物、温情、提醒类。"""
 _AI_PHRASES = (
     "据悉", "值得一提的是", "总的来说", "总而言之", "不难发现", "由此可见",
@@ -41,7 +46,7 @@ class EditorialError(RuntimeError):
 
 
 class UnsafeEditError(EditorialError):
-    """A proposed edit changed protected facts and must not be silently ignored."""
+    """A proposal changed protected facts and cannot be applied."""
 
 
 class _RetryableProposal(EditorialError):
@@ -56,6 +61,8 @@ class EditedArticle:
     tail_theme: str
     was_edited: bool
     warnings: tuple[str, ...] = ()
+    editors: tuple[str, ...] = ()
+    source: str = ""
 
 
 def _parse_json_object(raw: str) -> dict:
@@ -103,6 +110,39 @@ def _safe_digest(text: str) -> str:
 
 def _text_blocks(blocks: tuple[Block, ...]) -> list[str]:
     return [block.text for block in blocks if isinstance(block, TextBlock)]
+
+
+def _separate_byline(article: SourceArticle, value: object) -> tuple[SourceArticle, tuple[str, ...], str]:
+    if not isinstance(value, dict):
+        return article, (), ""
+    original, editors, source = value.get("original"), value.get("editors"), value.get("source", "")
+    if not isinstance(original, str) or not original.strip() or not isinstance(source, str):
+        return article, (), ""
+    if not isinstance(editors, list) or not editors or not all(isinstance(name, str) and name.strip() for name in editors):
+        return article, (), ""
+    names = tuple(name.strip() for name in editors)
+    source = source.strip()
+    remaining = original
+    for field in (*names, source):
+        if field:
+            _, match, remaining = remaining.partition(field)
+            if not match:
+                return article, (), ""
+    blocks = list(article.blocks)
+    for index in range(len(blocks) - 1, -1, -1):
+        block = blocks[index]
+        if isinstance(block, TextBlock):
+            if not block.text.endswith(original):
+                break
+            text = block.text.removesuffix(original).rstrip()
+            if text:
+                blocks[index] = replace(block, text=text)
+            else:
+                del blocks[index]
+            if any(isinstance(item, TextBlock) for item in blocks):
+                return replace(article, blocks=tuple(blocks)), names, source
+            break
+    return article, (), ""
 
 
 class ArticleEditor:
@@ -217,17 +257,23 @@ class ArticleEditor:
         )
 
     def edit(self, article: SourceArticle) -> EditedArticle:
+        body, editors, source = article, (), ""
+        fallback_warning = "自动润色未通过保守校验，已保留原文"
         for _ in range(2):
             try:
                 proposal = self._ask(article)
             except _RetryableProposal:
                 continue
-            except Exception as exc:
-                return self._fallback(article, "文字润色暂不可用，已保留原文")
+            except Exception:
+                fallback_warning = "文字润色暂不可用，已保留原文"
+                break
+            body, editors, source = _separate_byline(article, proposal.get("byline"))
             try:
-                return self._apply(article, proposal)
+                edited = self._apply(body, proposal)
             except UnsafeEditError:
-                raise
+                fallback_warning = "润色可能改动数字、链接或引语，已保留原文"
+                break
             except _RetryableProposal:
                 continue
-        return self._fallback(article, "自动润色未通过保守校验，已保留原文")
+            return replace(edited, editors=editors, source=source)
+        return replace(self._fallback(body, fallback_warning), editors=editors, source=source)

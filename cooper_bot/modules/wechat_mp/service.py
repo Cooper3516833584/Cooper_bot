@@ -5,15 +5,15 @@ import asyncio
 import hashlib
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import time
 
 from cooper_bot.modules.ai.message_context import extract_reply_message_id
 from .api import WeChatError, WeChatOutcomeUnknown
 from .command import WECHAT_USAGE
-from .content import SourceArticle, collect_quoted_forward, parse_articles
-from .editor import ArticleEditor, UnsafeEditError
+from .content import SourceArticle, TextBlock, collect_quoted_forward, parse_articles
+from .editor import TITLE_PREFIX, ArticleEditor, UnsafeEditError
 from .media import MediaError, PreparedImage, QQImageReader, prepare_image
 from .render import RenderError, draft_article, final_title, render_article, validate_article_fields, validate_content
 
@@ -53,7 +53,7 @@ def _result_line(item: _Outcome) -> str:
 
 class WeChatDraftService:
     def __init__(
-        self, log, *, gateway, api, asset_dir, state_path,
+        self, log, *, gateway, api, asset_dir, state_path, allowed_group_ids,
         reader: QQImageReader | None = None, editor: ArticleEditor | None = None,
         now=None, retention_days: int = 30, max_state_jobs: int = 500,
     ):
@@ -63,6 +63,7 @@ class WeChatDraftService:
         self.app_id = str(getattr(api, "app_id", ""))
         self.asset_dir = Path(asset_dir)
         self.state_path = Path(state_path)
+        self.allowed_group_ids = frozenset(allowed_group_ids)
         self.reader = reader or QQImageReader()
         self.editor = editor or ArticleEditor(gateway)
         self._now = now or time.time
@@ -145,6 +146,9 @@ class WeChatDraftService:
         if int(getattr(ctx, "level", 0) or 0) < 2:
             await reply(api, ctx, "权限不足：/wechat 需要至少 2 级权限。", logsvc)
             return
+        if ctx.scene == "group" and ctx.group_id not in self.allowed_group_ids:
+            await reply(api, ctx, "本群未开启审稿功能，不能使用 /wechat。", logsvc)
+            return
         if rest:
             await reply(api, ctx, WECHAT_USAGE, logsvc)
             return
@@ -154,7 +158,7 @@ class WeChatDraftService:
             return
         active_key = (self.app_id, str(quoted_id))
         if active_key in self._active:
-            await reply(api, ctx, "该转发正在排版处理中，请稍候。", logsvc)
+            await reply(api, ctx, "该稿件正在排版处理中，请稍候。", logsvc)
             return
         self._active.add(active_key)
         task = asyncio.create_task(self._run_job(api, ctx, str(quoted_id), reply, logsvc, active_key))
@@ -204,11 +208,11 @@ class WeChatDraftService:
                 events, _, _ = await collect_quoted_forward(api, quoted_id)
                 extraction = parse_articles(events)
             except Exception as exc:
-                message = str(exc) if type(exc).__name__ == "ForwardContentError" else "读取引用的合并转发失败，请稍后重试。"
+                message = str(exc) if type(exc).__name__ == "ForwardContentError" else "读取引用的快讯失败，请稍后重试。"
                 await self._say(reply, api, ctx, logsvc, message)
                 return
             if not extraction.articles and not extraction.problems:
-                await self._say(reply, api, ctx, logsvc, "引用的转发中没有找到带 #快讯# 的快讯稿件。")
+                await self._say(reply, api, ctx, logsvc, "引用的消息中没有找到带 #快讯# 的快讯稿件。")
                 return
             if extraction.limit_exceeded:
                 await self._say(reply, api, ctx, logsvc, extraction.warnings[-1])
@@ -299,6 +303,11 @@ class WeChatDraftService:
             outcome.warnings = edited.warnings
             title = final_title(edited.title)
             validate_article_fields(title, edited.digest)
+            original_title = edited.title.strip()
+            if title != TITLE_PREFIX + original_title:
+                if not any(isinstance(block, TextBlock) and original_title in block.text for block in edited.blocks):
+                    edited = replace(edited, blocks=(TextBlock(original_title), *edited.blocks))
+                outcome.warnings += ("标题已缩短，原标题保留在正文",)
 
             cover_id = cover_key = ""
             for draft_attempt in range(2):

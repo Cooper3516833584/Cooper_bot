@@ -11,6 +11,7 @@ import aiohttp
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from cooper_bot.core import config
+from cooper_bot.modules.vision.vision_skill import _refresh_qq_group_image_url
 from .content import ImageRef
 
 
@@ -190,9 +191,21 @@ class QQImageReader:
         except OSError as exc:
             raise MediaError("配图本地缓存读取失败") from exc
 
+    async def _read_remote(self, api, url: str) -> bytes:
+        try:
+            return await self._fetch(url)
+        except MediaError:
+            refreshed = await _refresh_qq_group_image_url(api, url)
+            if not refreshed:
+                raise
+            return await self._fetch(refreshed)
+
     async def read(self, api, image: ImageRef) -> bytes:
         if image.url and re.match(r"^https?://", image.url, flags=re.I):
-            return await self._fetch(image.url)
+            try:
+                return await self._read_remote(api, image.url)
+            except MediaError:
+                pass
         call = getattr(api, "call", None)
         if not callable(call):
             raise MediaError("无法取得配图")
@@ -210,7 +223,7 @@ class QQImageReader:
                 value = str(data.get(key) or "")
                 if value:
                     try:
-                        return await self._fetch(value)
+                        return await self._read_remote(api, value)
                     except MediaError:
                         pass
             for key in ("file", "file_path", "path"):

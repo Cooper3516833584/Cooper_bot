@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import re
 
 from .content import ImageBlock, TextBlock
 from .editor import AUTHOR, EDITOR_LINE, EditedArticle, MAX_AUTHOR_CHARS, MAX_DIGEST_CHARS, MAX_TITLE_CHARS, TITLE_PREFIX
@@ -11,7 +12,7 @@ BODY_STYLE = "font-size:17px;line-height:1.75;color:#000000;"
 PARAGRAPH_STYLE = "margin:0 0 30px;font-size:17px;line-height:1.75;color:#000000;"
 IMAGE_WRAPPER_STYLE = "margin:0 0 30px;text-align:center;"
 IMAGE_STYLE = "display:block;width:100%;height:auto;margin:0 auto;"
-EDITOR_STYLE = "margin:0 0 30px;font-size:14px;line-height:1.6;color:#b2b2b2;"
+EDITOR_STYLE = "margin:0 0 30px;text-align:center;font-size:14px;line-height:1.6;color:#b2b2b2;"
 TAIL_STYLE = "margin:0;text-align:center;"
 MAX_CONTENT_CHARS = 20_000
 MAX_CONTENT_BYTES = 1_000_000
@@ -22,9 +23,15 @@ class RenderError(ValueError):
 
 
 def final_title(original_title: str) -> str:
-    title = f"{TITLE_PREFIX}{original_title.strip()}"
-    _validate_title(title)
-    return title
+    title = original_title.strip()
+    limit = MAX_TITLE_CHARS - len(TITLE_PREFIX)
+    if len(title) > limit:
+        excerpt = title[:limit - 1]
+        breaks = list(re.finditer(r"[，、；：。]", excerpt))
+        if breaks and breaks[-1].start() >= limit // 3:
+            excerpt = excerpt[:breaks[-1].start()]
+        title = excerpt.rstrip(" ，、；：。！？…") + "…"
+    return TITLE_PREFIX + title
 
 
 def _validate_title(title: str) -> None:
@@ -56,7 +63,10 @@ def render_article(article: EditedArticle, image_urls: dict[str, str], tail_url:
             parts.append(
                 f'<section style="{IMAGE_WRAPPER_STYLE}"><img src="{escaped}" style="{IMAGE_STYLE}" /></section>'
             )
-    parts.append(f'<p style="{EDITOR_STYLE}">{html.escape(EDITOR_LINE, quote=False)}</p>')
+    editor_footer = html.escape(EDITOR_LINE + "、".join(article.editors), quote=False)
+    if article.source:
+        editor_footer += "<br />" + html.escape("来源：" + article.source, quote=False)
+    parts.append(f'<p style="{EDITOR_STYLE}">{editor_footer}</p>')
     if not tail_url:
         raise RenderError("缺少尾图地址")
     parts.append(

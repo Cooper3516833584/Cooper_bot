@@ -10,7 +10,7 @@ import pytest
 
 from cooper_bot.modules.wechat_mp import service as service_module
 from cooper_bot.modules.wechat_mp.api import WeChatError, WeChatOutcomeUnknown
-from cooper_bot.modules.wechat_mp.editor import EditedArticle, UnsafeEditError
+from cooper_bot.modules.wechat_mp.editor import ArticleEditor, EditedArticle, UnsafeEditError
 from cooper_bot.modules.wechat_mp.media import MediaError
 from cooper_bot.modules.wechat_mp.service import (
     COVER_FILENAME, TAIL_FILENAMES, UNKNOWN_DRAFT_TEXT, WeChatDraftService,
@@ -89,6 +89,8 @@ class FakeEditor:
         self.calls.append(article.title)
         if article.title == "长标题":
             return EditedArticle("一" * 40, article.blocks, "摘要。", "blue", False)
+        if article.title == "空摘要":
+            return EditedArticle(article.title, article.blocks, "", "blue", False)
         if article.title == "危险修改":
             raise UnsafeEditError("no")
         tail = "yellow" if article.title == "第二篇" else "blue"
@@ -107,13 +109,13 @@ class FakeReader:
         return image_bytes()
 
 
-def make_service(tmp_path, api=None, reader=None, editor=None, max_jobs=500):
+def make_service(tmp_path, api=None, reader=None, editor=None, max_jobs=500, allowed_group_ids=(90,)):
     api = api or FakeAPI()
     log = SimpleNamespace(info=lambda *_: None, warning=lambda *_: None)
     service = WeChatDraftService(
         log, gateway=SimpleNamespace(), api=api, asset_dir=make_assets(tmp_path),
         state_path=tmp_path / "state" / "state.json", reader=reader or FakeReader(),
-        editor=editor or FakeEditor(), max_state_jobs=max_jobs,
+        editor=editor or FakeEditor(), max_state_jobs=max_jobs, allowed_group_ids=allowed_group_ids,
     )
     return service, api
 
@@ -140,6 +142,29 @@ class Recorder:
 
     async def __call__(self, api, ctx, text, logsvc):
         self.messages.append(text)
+
+
+@pytest.mark.parametrize("scene,group_id,allowed", [
+    ("group", 90, True), ("group", 91, True), ("group", 92, False), ("private_friend", None, True),
+])
+@pytest.mark.asyncio
+async def test_group_draft_command_requires_enabled_manuscript_review(tmp_path, scene, group_id, allowed):
+    service, api = make_service(tmp_path, allowed_group_ids=(90, 91))
+    ctx = context()
+    ctx.scene, ctx.group_id = scene, group_id
+    evt = command_event()
+    evt["message_type"] = "group" if group_id is not None else "private"
+    evt["group_id"] = group_id
+    reply = Recorder()
+    await service.handle_command(api, ctx, evt, "", reply=reply, logsvc=None)
+    await service.wait_idle()
+
+    if allowed:
+        assert len(api.drafts) == 2
+        assert "已生成公众号草稿" in reply.messages[-1]
+    else:
+        assert not api.calls
+        assert reply.messages == ["本群未开启审稿功能，不能使用 /wechat。"]
 
 
 @pytest.mark.asyncio
@@ -277,7 +302,7 @@ async def test_retries_whitelist_rejection_during_initial_cover_upload(tmp_path,
 @pytest.mark.asyncio
 async def test_partial_failure_does_not_block_other_article_and_only_retries_failed(tmp_path):
     api = FakeAPI(messages=[
-        {"type": "text", "data": {"text": "#快讯# 【长标题】\n正文。"}},
+        {"type": "text", "data": {"text": "#快讯# 【空摘要】\n正文。"}},
         {"type": "text", "data": {"text": "#快讯# 【正常】\n正文。"}},
     ])
     service, _ = make_service(tmp_path, api=api)
@@ -286,13 +311,27 @@ async def test_partial_failure_does_not_block_other_article_and_only_retries_fai
                                  logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
     await service.wait_idle()
     assert len(api.drafts) == 1 and api.drafts[0]["title"] == "快讯 | 正常"
-    assert "标题超过 32 字" in reply.messages[-1]
+    assert "摘要为空" in reply.messages[-1]
     await service.handle_command(api, context(), command_event(), "", reply=reply,
                                  logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
     await service.wait_idle()
     assert len(api.drafts) == 1
     assert "此前已生成公众号草稿" in reply.messages[-1]
-    assert "标题超过 32 字" in reply.messages[-1]
+    assert "摘要为空" in reply.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_long_headline_is_shortened_but_kept_in_body(tmp_path):
+    api = FakeAPI(messages=[{"type": "text", "data": {"text": "#快讯# 【长标题】\n正文。"}}])
+    service, _ = make_service(tmp_path, api=api)
+    reply = Recorder()
+    await service.handle_command(api, context(), command_event(), "", reply=reply, logsvc=None)
+    await service.wait_idle()
+
+    draft, = api.drafts
+    assert draft["title"] == "快讯 | " + "一" * 26 + "…"
+    assert "一" * 40 in draft["content"] and "正文。" in draft["content"]
+    assert "原标题保留在正文" in reply.messages[-1]
 
 
 @pytest.mark.asyncio
@@ -317,18 +356,23 @@ async def test_missing_image_and_unsafe_edit_create_no_draft(tmp_path):
 
 @pytest.mark.asyncio
 async def test_inline_image_is_uploaded_and_placed_before_editor_and_tail(tmp_path):
+    byline = "（喻家山下编辑甲综合学校官网）"
     api = FakeAPI(messages=[
-        {"type": "text", "data": {"text": "#快讯# 【图文】\n第一段。"}},
+        {"type": "text", "data": {"text": f"#快讯# 【图文】\n第一段。\n{byline}"}},
         {"type": "image", "data": {"url": "https://img/1", "name": "photo.jpg"}},
     ])
-    service, _ = make_service(tmp_path, api=api)
+    gateway = SimpleNamespace(chat=lambda *_, **kwargs: json.dumps({
+        "digest": "摘要。", "tail": "blue", "byline": {"original": byline, "editors": ["甲"], "source": "学校官网"},
+    }))
+    service, _ = make_service(tmp_path, api=api, editor=ArticleEditor(gateway))
     reply = Recorder()
     await service.handle_command(api, context(), command_event(), "", reply=reply,
                                  logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
     await service.wait_idle()
     assert len(api.drafts) == 1
     content = api.drafts[0]["content"]
-    assert "第一段。" in content and "编辑：" in content
+    assert "第一段。" in content and "编辑：甲<br />来源：学校官网" in content
+    assert byline not in content
     assert content.index("第一段。") < content.index("https://mmbiz.qpic.cn/body-1") < content.index("编辑：")
     assert content.index("编辑：") < content.index("https://mmbiz.qpic.cn/body-2")
     assert len(api.images) == 2
