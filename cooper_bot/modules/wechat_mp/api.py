@@ -41,42 +41,48 @@ class WeChatDraftAPI:
     async def _request_once(self, method: str, path: str, *, params: dict | None = None,
                             json_body: dict | None = None, form: aiohttp.FormData | None = None,
                             stage: str = "wechat", mutation: bool = False) -> dict:
-        timeout = aiohttp.ClientTimeout(total=self.timeout)
+        timeout = aiohttp.ClientTimeout(total=self.timeout, connect=self.timeout / 2)
         url = self.base_url + path
+        response_error = WeChatOutcomeUnknown if mutation else WeChatError
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                kwargs = {"params": params or {}}
+                kwargs = {"params": params or {}, "allow_redirects": False}
                 if json_body is not None:
                     kwargs["data"] = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
                     kwargs["headers"] = {"Content-Type": "application/json; charset=utf-8"}
                 elif form is not None:
                     kwargs["data"] = form
                 async with session.request(method, url, **kwargs) as response:
-                    raw = await response.content.read(_MAX_RESPONSE_BYTES + 1)
-                    if len(raw) > _MAX_RESPONSE_BYTES:
-                        raise WeChatOutcomeUnknown(stage, "response_too_large")
                     if response.status != 200:
-                        if mutation:
-                            raise WeChatOutcomeUnknown(stage, f"http_{response.status}")
-                        raise WeChatError(stage, f"http_{response.status}")
+                        raise response_error(stage, f"http_{response.status}")
+                    try:
+                        await response.content.readexactly(_MAX_RESPONSE_BYTES + 1)
+                    except asyncio.IncompleteReadError as exc:
+                        raw = exc.partial
+                    else:
+                        raise response_error(stage, "response_too_large")
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
-                raise WeChatOutcomeUnknown(stage, "invalid_response") from None
+                raise response_error(stage, "invalid_response") from None
             if not isinstance(payload, dict):
-                raise WeChatOutcomeUnknown(stage, "invalid_response")
+                raise response_error(stage, "invalid_response")
             code = payload.get("errcode")
             if code not in (None, 0, "0"):
                 try:
                     numeric = int(code)
-                except (TypeError, ValueError):
-                    numeric = str(code)[:32]
+                except (TypeError, ValueError, OverflowError):
+                    raise response_error(stage, "invalid_response") from None
                 raise WeChatError(stage, numeric)
             return payload
         except WeChatError:
             raise
         except asyncio.CancelledError:
             raise
+        except aiohttp.ClientSSLError as exc:
+            raise WeChatError(stage, "tls_error") from exc
+        except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as exc:
+            raise WeChatError(stage, "connection_error") from exc
         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, OSError) as exc:
             if mutation:
                 raise WeChatOutcomeUnknown(stage, "network_result_unknown") from exc
@@ -116,10 +122,12 @@ class WeChatDraftAPI:
                     stage=stage, mutation=mutation,
                 )
             except WeChatError as exc:
-                if attempt == 0 and exc.code in _INVALID_TOKEN_CODES:
-                    self._token = ""
-                    self._token_deadline = 0.0
-                    continue
+                if exc.code in _INVALID_TOKEN_CODES:
+                    if self._token == token:
+                        self._token = ""
+                        self._token_deadline = 0.0
+                    if attempt == 0 and not mutation:
+                        continue
                 raise
         raise WeChatError(stage, "authorization_failed")
 
@@ -155,7 +163,7 @@ class WeChatDraftAPI:
             json_body={"articles": [article]}, mutation=True,
         )
         media_id = payload.get("media_id")
-        if not isinstance(media_id, str) or not media_id:
+        if not isinstance(media_id, str) or not media_id.strip():
             raise WeChatOutcomeUnknown("draft_add", "missing_media_id")
         return media_id
 

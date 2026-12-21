@@ -387,14 +387,19 @@ def test_greeting_uses_actual_column_tag_without_requiring_signature(text, expec
     assert greeting_kind(text) == expected
 
 
-async def test_noon_submission_without_image_sets_actual_editors_evening_shift(service, api):
+@pytest.mark.parametrize("title,hour", [("早安", 8), ("午安", 12)])
+async def test_greeting_submission_switches_daily_editor_and_evening_shift(service, api, title, hour):
+    assert await service.editors_on_duty(api, DAY) == {42}
     api.call.return_value = ok({"messages": [{"sender": {"user_id": 9000}, "message": [
-        {"type": "text", "data": {"text": "#午安华中大#\n正文"}},
+        {"type": "text", "data": {"text": f"#{title}华中大#\n正文"}},
     ]}]})
-    noon = event(forward="noon", uid=44)
-    noon["time"] = int(datetime(2026, 10, 20, 12, 5, tzinfo=_TZ).timestamp())
-    await service._record(api, noon, DAY)
+    greeting = event(forward="greeting", uid=44)
+    greeting["time"] = int(datetime(2026, 10, 20, hour, 5, tzinfo=_TZ).timestamp())
+    await service._record(api, greeting, DAY)
     assert service._day(DAY)["morning_editor"]["user_id"] == 44
+    service = EditorDutyService(service.log, config_path=service.config_path, state_path=service.state_path)
+    assert await service.editors_on_duty(api, DAY) == {44}
+    assert await service.editors_on_duty(api, DAY, slot="morning") == {42}
     api.call.return_value = ok({"messages": [event(day=date(2026, 10, 19))]})
     service._published = AsyncMock(return_value=False)
     await service.check_once(api, datetime(2026, 10, 20, 22, 55, tzinfo=_TZ))

@@ -23,13 +23,17 @@ class RenderError(ValueError):
 
 def final_title(original_title: str) -> str:
     title = f"{TITLE_PREFIX}{original_title.strip()}"
-    if len(title) > MAX_TITLE_CHARS:
-        raise RenderError(f"标题超过 {MAX_TITLE_CHARS} 字，请缩短后重试")
+    _validate_title(title)
     return title
 
 
+def _validate_title(title: str) -> None:
+    if len(title) > MAX_TITLE_CHARS:
+        raise RenderError(f"标题超过 {MAX_TITLE_CHARS} 字，请缩短后重试")
+
+
 def validate_article_fields(title: str, digest: str) -> None:
-    final_title(title)
+    _validate_title(title)
     if not digest or len(digest) > MAX_DIGEST_CHARS or "\n" in digest or "\r" in digest:
         raise RenderError(f"摘要为空、含换行或超过 {MAX_DIGEST_CHARS} 字")
     if len(AUTHOR) > MAX_AUTHOR_CHARS:

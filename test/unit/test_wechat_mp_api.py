@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+from unittest.mock import MagicMock
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 import pytest
 
 from cooper_bot.modules.wechat_mp.api import WeChatDraftAPI, WeChatError, WeChatOutcomeUnknown
@@ -75,6 +81,62 @@ async def test_draft_outcome_unknown_is_exposed_for_no_retry_handling():
     api.unknown_draft = True
     with pytest.raises(WeChatOutcomeUnknown):
         await api.add_draft({"title": "x"})
+
+
+@pytest.mark.asyncio
+async def test_invalid_draft_token_is_refreshed_on_the_next_attempt(monkeypatch):
+    api = StubAPI()
+    request = api._request_once
+    tokens = []
+
+    async def request_once(method, path, **kwargs):
+        if path == "/cgi-bin/draft/add":
+            tokens.append(kwargs["params"]["access_token"])
+            if len(tokens) == 1:
+                raise WeChatError("draft_add", 42001)
+        return await request(method, path, **kwargs)
+
+    monkeypatch.setattr(api, "_request_once", request_once)
+    with pytest.raises(WeChatError, match="42001"):
+        await api.add_draft({"title": "x"})
+    assert tokens == ["token-1"]
+    assert await api.add_draft({"title": "x"}) == "draft-media"
+    assert tokens == ["token-1", "token-2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,error_type,code", [
+    (aiohttp.ConnectionTimeoutError, WeChatError, "connection_error"),
+    (aiohttp.SocketTimeoutError, WeChatOutcomeUnknown, "network_result_unknown"),
+    (aiohttp.ServerDisconnectedError, WeChatOutcomeUnknown, "network_result_unknown"),
+])
+async def test_draft_distinguishes_connection_failure_from_missing_result(monkeypatch, failure, error_type, code):
+    session = MagicMock()
+    session.__aenter__.return_value = session
+    session.request.return_value.__aenter__.side_effect = failure
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda **kwargs: session)
+    api = WeChatDraftAPI("wx-test", "not-a-real-secret")
+    with pytest.raises(error_type) as caught:
+        await api._request_once("POST", "/cgi-bin/draft/add", stage="draft_add", mutation=True)
+    assert type(caught.value) is error_type and caught.value.code == code
+
+
+@pytest.mark.asyncio
+async def test_fragmented_draft_response_is_read_to_completion():
+    async def create_draft(request):
+        response = web.StreamResponse()
+        await response.prepare(request)
+        await response.write(b'{"media_')
+        await asyncio.sleep(0.02)
+        await response.write_eof(b'id":"draft-media"}')
+        return response
+
+    app = web.Application()
+    app.router.add_post("/cgi-bin/draft/add", create_draft)
+    async with TestServer(app) as server:
+        api = WeChatDraftAPI("wx-test", "not-a-real-secret", base_url=str(server.make_url("/")))
+        response = await api._request_once("POST", "/cgi-bin/draft/add", stage="draft_add", mutation=True)
+    assert response == {"media_id": "draft-media"}
 
 
 @pytest.mark.asyncio

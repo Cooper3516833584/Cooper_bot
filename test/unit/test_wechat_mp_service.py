@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from asyncio import CancelledError
 from io import BytesIO
 import json
 from types import SimpleNamespace
@@ -7,7 +8,8 @@ from types import SimpleNamespace
 from PIL import Image
 import pytest
 
-from cooper_bot.modules.wechat_mp.api import WeChatOutcomeUnknown
+from cooper_bot.modules.wechat_mp import service as service_module
+from cooper_bot.modules.wechat_mp.api import WeChatError, WeChatOutcomeUnknown
 from cooper_bot.modules.wechat_mp.editor import EditedArticle, UnsafeEditError
 from cooper_bot.modules.wechat_mp.media import MediaError
 from cooper_bot.modules.wechat_mp.service import (
@@ -155,8 +157,9 @@ async def test_draft_per_article_styles_assets_cover_reuse_and_idempotent_replay
     assert "font-size:17px" in first["content"] and "color:#000000" in first["content"]
     assert "font-size:14px" in first["content"] and "color:#b2b2b2" in first["content"]
     assert "编辑：" in first["content"] and api.images
-    assert "已生成公众号草稿，草稿ID：draft-1" in reply.messages[-1]
-    assert "draft-2" in reply.messages[-1]
+    assert len(reply.messages) == 3
+    assert "已生成公众号草稿，草稿ID：draft-1" in reply.messages[1]
+    assert "已生成公众号草稿，草稿ID：draft-2" in reply.messages[2]
     assert api.cover_uploads == 1
     state_text = (tmp_path / "state" / "state.json").read_text(encoding="utf-8")
     assert "第一篇正文" not in state_text and "draft-1" in state_text
@@ -190,6 +193,85 @@ async def test_unknown_draft_is_never_retried_after_repeated_command(tmp_path):
         await service.wait_idle()
     assert len(api.drafts) == 1
     assert UNKNOWN_DRAFT_TEXT in reply.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_draft_retries_only_failed_submission_and_replies_before_next_article(tmp_path, monkeypatch):
+    service, api = make_service(tmp_path)
+    reply = Recorder()
+    sleeps = []
+    original_add = api.add_draft
+
+    async def record_sleep(seconds):
+        sleeps.append(seconds)
+        assert len(reply.messages) == 1
+
+    async def add_draft(article):
+        if len(api.drafts) == 3:
+            assert "已生成公众号草稿，草稿ID：draft-3" in reply.messages[-1]
+        api.add_error = {
+            0: WeChatError("draft_add", "connection_error"),
+            1: WeChatError("draft_add", 40164),
+        }.get(len(api.drafts))
+        return await original_add(article)
+
+    monkeypatch.setattr(service_module.asyncio, "sleep", record_sleep)
+    api.add_draft = add_draft
+    await service.handle_command(api, context(), command_event(), "", reply=reply, logsvc=None)
+    await service.wait_idle()
+
+    assert sleeps == [2, 2]
+    assert api.drafts[0] == api.drafts[1] == api.drafts[2]
+    assert api.cover_uploads == 1 and len(api.images) == 2
+    assert len(reply.messages) == 3 and "草稿ID：draft-4" in reply.messages[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_wait", [False, True])
+async def test_failed_draft_stops_at_retry_limit_or_cancellation(tmp_path, monkeypatch, cancel_during_wait):
+    api = FakeAPI(messages=[{"type": "text", "data": {"text": "#快讯# 【唯一一篇】\n正文。"}}])
+    api.add_error = WeChatError("draft_add", -1)
+    service, _ = make_service(tmp_path, api=api)
+    reply = Recorder()
+    sleeps = []
+
+    async def record_sleep(seconds):
+        sleeps.append(seconds)
+        if cancel_during_wait:
+            raise CancelledError
+
+    monkeypatch.setattr(service_module.asyncio, "sleep", record_sleep)
+    await service.handle_command(api, context(), command_event(), "", reply=reply, logsvc=None)
+    await service.wait_idle()
+
+    assert len(api.drafts) == (1 if cancel_during_wait else 21)
+    assert sleeps == [2] * (1 if cancel_during_wait else 20)
+    assert all("已生成公众号草稿" not in message for message in reply.messages)
+    state = json.loads(service.state_path.read_text(encoding="utf-8"))
+    assert next(iter(state["jobs"].values()))["articles"]["1"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_retries_whitelist_rejection_during_initial_cover_upload(tmp_path, monkeypatch):
+    service, api = make_service(tmp_path)
+    upload = api.upload_permanent_image
+    wait = []
+
+    async def upload_cover(*args):
+        if not wait:
+            raise WeChatError("token", 40164)
+        return await upload(*args)
+
+    async def record_sleep(seconds):
+        wait.append(seconds)
+
+    api.upload_permanent_image = upload_cover
+    monkeypatch.setattr(service_module.asyncio, "sleep", record_sleep)
+    reply = Recorder()
+    await service.handle_command(api, context(), command_event(), "", reply=reply, logsvc=None)
+    await service.wait_idle()
+    assert wait == [2] and len(api.drafts) == 2
+    assert "已生成公众号草稿，草稿ID：draft-1" in reply.messages[1]
 
 
 @pytest.mark.asyncio

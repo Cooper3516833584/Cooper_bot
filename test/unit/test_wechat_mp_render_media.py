@@ -38,7 +38,10 @@ def test_render_inline_styles_order_escaping_and_margins():
 
 def test_title_prefix_and_length_limit():
     assert final_title("校园活动举行") == "快讯 | 校园活动举行"
-    assert len(final_title("一" * 27)) == 32
+    title = final_title("一" * 27)
+    assert len(title) == 32
+    payload = draft_article(title, "摘要。", "<p>正文</p>", "cover-media")
+    assert payload["title"] == title
     with pytest.raises(RenderError):
         final_title("一" * 28)
 

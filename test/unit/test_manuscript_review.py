@@ -107,7 +107,13 @@ async def test_forward_gets_every_node_and_resolves_nested_images():
         {"location": "3.1", "quote": "", "kind": "image", "problem": "左上方有无关状态栏", "fix": "裁掉状态栏"},
     ]
     gateway = Gateway(review_response(*issues))
+    gateway.result["drafts"][0]["suggestions"] = [{"location": "3.2", "text": "可提高亮度"}]
     service, api, vision = setup(gateway)
+    vision.inspect_image_json.side_effect = [
+        OSError("early image unavailable"),
+        {"observation": "左上方有无关状态栏"},
+        {"observation": "画面偏暗"},
+    ]
     api.call.side_effect = [
         {"status": "ok", "retcode": 0, "data": {"messages": [
             {"content": [segment("image", file="early")]},
@@ -129,12 +135,14 @@ async def test_forward_gets_every_node_and_resolves_nested_images():
         ("set_msg_emoji_like", {"message_id": 20, "emoji_id": "289", "set": True}),
         ("set_msg_emoji_like", {"message_id": 20, "emoji_id": "289", "set": False}),
     ]
-    assert list(gateway.inputs[1]["images"]) == ["1.1", "3.1", "3.2"]
+    assert list(gateway.inputs[1]["images"]) == ["3.1", "3.2"]
     assert gateway.inputs[1]["parts"][-1]["lines"] == ["（喻家山下编辑甲）"]
     assert vision.inspect_image_json.await_count == 3
     output = api.send_group_msg.await_args.args[1][-1]["data"]["text"]
-    assert "第 2 段「＃快讯＃」" in output
-    assert "图片 3.1" in output
+    assert "标签「＃快讯＃」" in output
+    assert "第 2 张图：左上方有无关状态栏" in output
+    assert "建议（第 3 张图）：可提高亮度" in output
+    assert "1 张图片未能完成视觉检查" in output
 
 
 async def test_ordinary_candidate_is_classified_and_silent_without_image_call():
@@ -339,6 +347,42 @@ async def test_review_uses_physical_lines_and_rejects_unsupported_layout_and_sou
     reply = api.send_group_msg.await_args.args[1][-1]["data"]["text"]
     assert "12月14日" in reply
     assert "换行" not in reply and "空行" not in reply and "来源" not in reply
+
+
+@pytest.mark.parametrize("header", ["#山下评# 【标题】", "#山下评#\r\n【标题】"])
+async def test_review_locates_a_quote_in_the_ninth_body_paragraph_of_one_message(header):
+    quote = "也可以可以用这段时间"
+    gateway = Gateway(review_response(
+        {"location": "1", "quote": quote, "kind": "text", "problem": "用词重复", "fix": "删去重复的词"},
+        {"location": "1", "quote": "重复用语", "kind": "text", "problem": "需核对用语", "fix": "检查原文"},
+    ))
+    service, api, _ = setup(gateway)
+    paragraphs = ["重复用语放在首段。", "第二段有换行，\r\n仍是同一段。"]
+    paragraphs.extend(f"说明内容 {number}。" for number in range(3, 9))
+    paragraphs.extend([f"这里{quote}思考。", "末段也有重复用语。"])
+    body = "\r\n　\r\n".join([header, *paragraphs])
+    service.observe_event(api, event(26, segment("text", text=body)))
+    await finish(service)
+
+    reply = api.send_group_msg.await_args.args[1][-1]["data"]["text"]
+    assert f"正文第 9 段「{quote}」" in reply
+    assert "原文「重复用语」" in reply
+    assert "第 1 段" not in reply
+
+
+async def test_multi_message_review_locates_quotes_by_original_line_when_no_blank_lines():
+    gateway = Gateway(review_response(
+        {"location": "2", "quote": "日期写法", "kind": "text", "problem": "日期格式错误", "fix": "更换格式"},
+        {"location": "2", "quote": "喻家山下编辑甲", "kind": "text", "problem": "署名待核对", "fix": "检查署名"},
+    ))
+    service, api, _ = setup(gateway)
+    service.observe_event(api, event(1, segment("text", text="#快讯# 【标题】\n首条正文。")))
+    service.observe_event(api, event(2, segment("text", text="续写正文。\n日期写法需修正。\n（喻家山下编辑甲）")))
+    await finish(service)
+
+    reply = api.send_group_msg.await_args.args[1][-1]["data"]["text"]
+    assert "所在消息原文第 2 行「日期写法」" in reply
+    assert "署名「喻家山下编辑甲」" in reply
 
 
 async def test_direct_uses_only_same_editors_minute_before_trigger_and_followups():

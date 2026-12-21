@@ -16,6 +16,10 @@ from cooper_bot.modules.vision.vision_skill import VisionSlot, vision_failure_re
 
 _TAG = re.compile(r"[#＃](?:[^#＃\r\n]{0,80})[#＃]")
 _TITLE = re.compile(r"^[ \t\u3000]*[#＃][^#＃\r\n]{1,80}[#＃][ \t\u3000]*【[^】\r\n]+】", re.M)
+_OPENING_TITLE = re.compile(r"^\s*(?:[#＃][^#＃\n]{0,80}[#＃]\s*)?【[^】\n]+】(?=[ \t\u3000]*(?:\n|$))")
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+_PARAGRAPH_BREAK = re.compile(r"\n(?:[ \t\u3000]*\n)+")
+_BYLINE = re.compile(r"^[ \t\u3000]*(?:[（(][ \t\u3000]*喻家山下编辑|今日编辑[：:])")
 _SOURCE_SIGNAL = re.compile(r"综合|转载|摘编|转自|据.{1,28}(?:报道|消息|发布)|(?:新闻)?来源[：:]|"
                             r"原文链接|https?://|(?:官方)?公众号|官微|微博|小红书")
 _MISSING_SOURCE = re.compile(r"(?:缺少|缺失|缺乏|欠缺|未注明|未写明|未标明|未标注).{0,12}(?:综合|来源|信源)")
@@ -58,9 +62,10 @@ images 是实际视觉模型取得的观察；只检查有观察的图片，不�
 {"drafts":[{"issues":[{"location":"1","quote":"短原文","kind":"text","problem":"问题","fix":"最小修改"}],
 "suggestions":[{"location":"1","text":"可选建议"}]}]}。
 每篇按首次出现顺序报告。只有确认是稿件才放入 drafts；无待审稿时 drafts 为空。
-location 使用 part 的 id，或图片 id（如 2.1）。kind 只能是 text、title_linebreak、title_blankline、source_missing、image、image_count 或 image_missing。
+location 使用 part 的 id，或图片 id（如 2.1）。这些 id 仅供定位；不要在问题、修改或建议中自行写第几段或第几张图。
+kind 只能是 text、title_linebreak、title_blankline、source_missing、image、image_count 或 image_missing。
 任何涉及标题与正文之间是否有换行或空行的问题都必须使用对应的 title_* 类型；外部信源缺项必须使用 source_missing。
-image 使用真实有观察的图片 id，quote 留空。文本 quote 必须逐字取自该 part；缺项及跨段排版可留空。
+image 使用真实有观察的图片 id，quote 留空。文本 quote 必须逐字取自该 part，尽量选只出现一次的短原文；缺项及跨段排版可留空。
 image_count 和 image_missing 使用所属正文 part 的 id，quote 留空。每篇最多 8 条问题和 3 条建议。
 problem 和 fix 各为简短的一句话，避免重复；没有问题时 issues 为空。不要返回标题摘要或通篇改写。"""
 
@@ -464,13 +469,13 @@ class ManuscriptReviewService:
         elif files:
             self.log.warning(f"识图失败（媒体审稿，消息 {mid}）：视觉服务未就绪，跳过 {len(files)} 张配图")
         for part, row in zip(material.parts, payload["parts"], strict=True):
-            row["lines"] = re.split(r"\r\n|\r|\n", row.pop("text"))
+            row["lines"] = _LINE_BREAK.split(row.pop("text"))
             row["title_gap"] = _title_gap(part.text)
         payload["images"] = images
         payload["unchecked_image_count"] = len(files) - len(images)
         result = await self._model(self.rules + "\n\n" + _REVIEW_PROTOCOL, payload, 2600)
         return _render(
-            result, material, images, len(files) - len(images),
+            result, material, images, {ref: number for number, (ref, _) in enumerate(files, 1)},
             can_check_media=material.complete,
         )
 
@@ -514,12 +519,56 @@ def _acknowledged(response) -> bool:
     return isinstance(response, dict) and response.get("status") == "ok" and response.get("retcode") == 0
 
 
-def _render(result, material, images, unchecked: int, *, can_check_media: bool) -> tuple[str, bool]:
+def _quote_location(text: str, quote: str, *, multiple_messages: bool) -> str:
+    quote = quote.strip()
+    start = text.find(quote)
+    if not quote or start < 0 or text.find(quote, start + 1) >= 0:
+        return "原文"
+    end = start + len(quote)
+    body_start, body_end = 0, len(text)
+    for title in _TITLE.finditer(text):
+        if end <= title.start():
+            body_end = title.start()
+            break
+        if start < title.end():
+            return "标题" if start >= title.start() and end <= title.end() else "原文"
+        body_start = title.end()
+    if body_start == 0 and (title := _OPENING_TITLE.match(text, 0, body_end)):
+        if start < title.end():
+            return "标题" if end <= title.end() else "原文"
+        body_start = title.end()
+
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", start)
+    line = text[line_start:] if line_end < 0 else text[line_start:line_end]
+    if _BYLINE.match(line):
+        return "署名"
+
+    scope = "所在消息" if multiple_messages else ""
+    body = text[body_start:body_end].strip()
+    tag = _TAG.match(body)
+    if tag and quote in tag.group():
+        return "标签"
+    if tag and not body.split("\n", 1)[0][tag.end():].strip():
+        body = body[tag.end():].lstrip()
+    paragraphs = _PARAGRAPH_BREAK.split(body)
+    if len(paragraphs) == 1 and "\n" in body and "\n" not in quote:
+        line_number = text.count("\n", 0, start) + 1
+        return f"{scope}原文第 {line_number} 行"
+    for number, paragraph in enumerate(paragraphs, 1):
+        if quote in paragraph:
+            return f"{scope}正文第 {number} 段"
+    return "原文"
+
+
+def _render(result, material, images, image_numbers, *, can_check_media: bool) -> tuple[str, bool]:
     drafts = result.get("drafts") if isinstance(result, dict) else None
     if not isinstance(drafts, list):
         raise ValueError("稿件审查返回格式错误")
-    texts = {part.ref: part.text for part in material.parts}
+    texts = {part.ref: _LINE_BREAK.sub("\n", part.text) for part in material.parts}
     locations = set(texts) | set(images)
+    multiple_messages = sum(bool(text.strip()) for text in texts.values()) > 1
+    unchecked = len(image_numbers) - len(images)
     output = []
     format_passed = 0 < len(drafts) <= 8 and material.complete and unchecked == 0
     for number, draft in enumerate(drafts[:8], 1):
@@ -540,6 +589,7 @@ def _render(result, material, images, unchecked: int, *, can_check_media: bool) 
             problem, fix = _plain(item.get("problem"), 150), _plain(item.get("fix"), 150)
             if ref not in locations or not problem or not fix or not isinstance(quote, str) or len(quote) > 100:
                 continue
+            quote = _LINE_BREAK.sub("\n", quote)
             if kind in ("text", "title_linebreak", "title_blankline", "source_missing"):
                 if ref not in texts or (quote and quote not in texts[ref]):
                     continue
@@ -551,8 +601,9 @@ def _render(result, material, images, unchecked: int, *, can_check_media: bool) 
             if kind == "source_missing":
                 source_ref = _plain(item.get("source_ref"), 12)
                 source_quote = item.get("source_quote")
-                if (source_ref not in texts or not isinstance(source_quote, str) or not 0 < len(source_quote) <= 160
-                        or source_quote not in texts[source_ref] or not _SOURCE_SIGNAL.search(source_quote)):
+                if source_ref not in texts or not isinstance(source_quote, str) or not 0 < len(source_quote) <= 160:
+                    continue
+                if _LINE_BREAK.sub("\n", source_quote) not in texts[source_ref] or not _SOURCE_SIGNAL.search(source_quote):
                     continue
             if kind == "image" and (ref not in images or quote):
                 continue
@@ -561,7 +612,16 @@ def _render(result, material, images, unchecked: int, *, can_check_media: bool) 
             if kind not in ("text", "title_linebreak", "title_blankline", "source_missing",
                             "image", "image_count", "image_missing"):
                 continue
-            where = f"图片 {ref}" if kind == "image" else f"第 {ref} 段"
+            if kind == "image":
+                where = f"第 {image_numbers[ref]} 张图"
+            elif kind in title_kinds:
+                where = "标题后"
+            elif kind in ("image_count", "image_missing"):
+                where = "配图"
+            elif quote:
+                where = _quote_location(texts[ref], quote, multiple_messages=multiple_messages)
+            else:
+                where = "稿件"
             if quote:
                 where += f"「{_plain(quote, 100)}」"
             problem = problem.rstrip("。；")
@@ -579,7 +639,8 @@ def _render(result, material, images, unchecked: int, *, can_check_media: bool) 
                 ref = _plain(item.get("location"), 12)
                 suggestion = _plain(item.get("text"), 160)
                 if suggestion and ref in locations:
-                    output.append(f"建议（第 {ref} 处）：{suggestion}")
+                    where = f"（第 {image_numbers[ref]} 张图）" if ref in images else ""
+                    output.append(f"建议{where}：{suggestion}")
     if len(drafts) > 8:
         output.append("未检查：回复最多列出前 8 篇，请将其余稿件分开发送。")
     if output and not material.complete:

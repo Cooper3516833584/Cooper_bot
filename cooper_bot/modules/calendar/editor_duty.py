@@ -322,7 +322,9 @@ class EditorDutyService:
             present = any(self._positive_id(member.get("user_id")) == override for member in members)
             return {override} if present else set()
         entry = self._state["days"].get(day.isoformat(), {})
-        substitute = entry.get("morning_editor", entry.get("morning", {})).get("user_id") if slot == "evening" else None
+        substitute = None
+        if slot in (None, "evening"):
+            substitute = entry.get("morning_editor", entry.get("morning", {})).get("user_id")
         member_cards = {uid: str(member.get("card") or "") for member in members if isinstance(member, dict)
                         and (uid := self._positive_id(member.get("user_id"))) and uid not in excluded}
         if substitute and substitute not in excluded and substitute != self.publisher_id:
