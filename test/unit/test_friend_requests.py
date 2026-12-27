@@ -169,7 +169,6 @@ async def test_ws_friend_message_still_dispatches_while_completion_is_pending(mo
 
     api = SimpleNamespace(complete_friend_request=AsyncMock(side_effect=complete), send_private_msg=AsyncMock())
     ai = SimpleNamespace(
-        load_kimi_capability_cache=AsyncMock(return_value=SimpleNamespace(public_forbidden_tools_blocked=True)),
         bootstrap_sync=AsyncMock(), bootstrap_post_startup_sync=AsyncMock(),
     )
     monkeypatch.setattr(client.websockets, "connect", lambda *_args, **_kwargs: WS())

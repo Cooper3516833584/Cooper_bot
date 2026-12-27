@@ -12,13 +12,15 @@ import time
 from cooper_bot.modules.ai.message_context import extract_reply_message_id
 from .api import WeChatError, WeChatOutcomeUnknown
 from .command import WECHAT_USAGE
-from .content import SourceArticle, TextBlock, collect_quoted_forward, parse_articles
+from .content import ForwardContentError, SourceArticle, TextBlock, collect_quoted_forward
+from .draft_content import parse_drafts
 from .editor import TITLE_PREFIX, ArticleEditor, UnsafeEditError
 from .media import MediaError, PreparedImage, QQImageReader, prepare_image
 from .render import RenderError, draft_article, final_title, render_article, validate_article_fields, validate_content
 
 
 COVER_FILENAME = "最新消息.jpg"
+GENERAL_COVER_FILENAME = "通用封面.jpg"
 TAIL_FILENAMES = {"green": "尾图_绿.png", "blue": "尾图_蓝.png", "yellow": "尾图_黄.png"}
 UNKNOWN_DRAFT_TEXT = "创建草稿结果未确认，请先到公众号草稿箱核对，不要重复发送本指令。"
 _MAX_RETRIES = 20
@@ -72,6 +74,7 @@ class WeChatDraftService:
         self._state = {"version": 1, "jobs": {}, "covers": {}}
         self._state_lock = asyncio.Lock()
         self._cover_lock = asyncio.Lock()
+        self._image_slots = asyncio.Semaphore(2)
         self._active: set[tuple[str, str]] = set()
         self._tasks: set[asyncio.Task] = set()
         self._asset_cache: dict[str, tuple[str, object]] = {}
@@ -114,11 +117,11 @@ class WeChatDraftService:
             job = self._state.get("jobs", {}).get(job_key)
             return json.loads(json.dumps(job or {}))
 
-    async def _set_article_status(self, job_key: str, ordinal: int, status: str, *, media_id: str = "") -> None:
+    async def _set_article_status(self, job_key: str, article_key: str, status: str, *, media_id: str = "") -> None:
         async with self._state_lock:
             now = float(self._now())
             job = self._state.setdefault("jobs", {}).setdefault(job_key, {"articles": {}, "updated_at": now})
-            entry = job.setdefault("articles", {}).setdefault(str(ordinal), {})
+            entry = job.setdefault("articles", {}).setdefault(article_key, {})
             entry["status"] = status
             if media_id:
                 entry["media_id"] = media_id
@@ -161,10 +164,10 @@ class WeChatDraftService:
             await reply(api, ctx, "该稿件正在排版处理中，请稍候。", logsvc)
             return
         self._active.add(active_key)
-        task = asyncio.create_task(self._run_job(api, ctx, str(quoted_id), reply, logsvc, active_key))
+        task = asyncio.create_task(self._run_job(api, ctx, evt, str(quoted_id), reply, logsvc, active_key))
         self._tasks.add(task)
         task.add_done_callback(self._job_done)
-        await reply(api, ctx, "已收到，正在处理公众号快讯。", logsvc)
+        await reply(api, ctx, "已收到，正在排版公众号稿件。", logsvc)
 
     def _job_done(self, task: asyncio.Task) -> None:
         self._tasks.discard(task)
@@ -172,7 +175,7 @@ class WeChatDraftService:
             return
         exc = task.exception()
         if exc is not None:
-            self.log.warning(f"公众号快讯任务异常 ({type(exc).__name__})")
+            self.log.warning(f"公众号草稿任务异常 ({type(exc).__name__})")
 
     async def wait_idle(self) -> None:
         while self._tasks:
@@ -195,24 +198,24 @@ class WeChatDraftService:
         try:
             await reply(api, ctx, text, logsvc)
         except Exception as exc:
-            self.log.warning(f"公众号快讯回执发送失败 ({type(exc).__name__})")
+            self.log.warning(f"公众号草稿回执发送失败 ({type(exc).__name__})")
 
     def _format_result(self, lines: list[str], extraction_warnings: list[str]) -> str:
         if not lines and not extraction_warnings:
-            return "没有找到可生成的公众号快讯草稿。"
+            return "没有找到可生成的公众号稿件。"
         return "\n".join([*lines, *extraction_warnings]).strip()
 
-    async def _run_job(self, api, ctx, quoted_id: str, reply, logsvc, active_key) -> None:
+    async def _run_job(self, api, ctx, evt: dict, quoted_id: str, reply, logsvc, active_key) -> None:
         try:
             try:
-                events, _, _ = await collect_quoted_forward(api, quoted_id)
-                extraction = parse_articles(events)
+                events, _, _ = await collect_quoted_forward(api, quoted_id, command_event=evt)
+                extraction = parse_drafts(events)
             except Exception as exc:
-                message = str(exc) if type(exc).__name__ == "ForwardContentError" else "读取引用的快讯失败，请稍后重试。"
+                message = str(exc) if isinstance(exc, ForwardContentError) else "读取引用的稿件失败，请稍后重试。"
                 await self._say(reply, api, ctx, logsvc, message)
                 return
             if not extraction.articles and not extraction.problems:
-                await self._say(reply, api, ctx, logsvc, "引用的消息中没有找到带 #快讯# 的快讯稿件。")
+                await self._say(reply, api, ctx, logsvc, self._format_result([], extraction.warnings))
                 return
             if extraction.limit_exceeded:
                 await self._say(reply, api, ctx, logsvc, extraction.warnings[-1])
@@ -224,7 +227,8 @@ class WeChatDraftService:
             for problem in extraction.problems:
                 outcomes.append(_Outcome(problem.ordinal, problem.title, reason=problem.reason))
             for article in extraction.articles:
-                previous = statuses.get(str(article.ordinal), {})
+                article_key = article.state_key or str(article.ordinal)
+                previous = statuses.get(article_key, {})
                 status = previous.get("status") if isinstance(previous, dict) else None
                 if status == "done" and isinstance(previous.get("media_id"), str):
                     outcomes.append(_Outcome(article.ordinal, article.title, ok=True, existing=True,
@@ -233,7 +237,7 @@ class WeChatDraftService:
                 if status in ("creating", "unknown"):
                     outcomes.append(_Outcome(article.ordinal, article.title, reason=UNKNOWN_DRAFT_TEXT))
                     continue
-                outcome = await self._process_article(api, article, job_key)
+                outcome = await self._process_article(api, article, job_key, article_key)
                 outcomes.append(outcome)
                 if outcome.ok:
                     await self._say(reply, api, ctx, logsvc, _result_line(outcome))
@@ -241,12 +245,12 @@ class WeChatDraftService:
             lines = [_result_line(item) for item in outcomes if not item.ok or item.existing]
             if lines or extraction.warnings or not outcomes:
                 await self._say(reply, api, ctx, logsvc, self._format_result(lines, extraction.warnings))
-            self.log.info(f"公众号快讯处理结束：成功 {sum(1 for x in outcomes if x.ok)}，未成功 {sum(1 for x in outcomes if not x.ok)}")
+            self.log.info(f"公众号草稿处理结束：成功 {sum(1 for x in outcomes if x.ok)}，未成功 {sum(1 for x in outcomes if not x.ok)}")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.log.warning(f"公众号快讯处理失败 ({type(exc).__name__})")
-            await self._say(reply, api, ctx, logsvc, "公众号快讯处理失败，请稍后重试。")
+            self.log.warning(f"公众号草稿处理失败 ({type(exc).__name__})")
+            await self._say(reply, api, ctx, logsvc, "公众号稿件处理失败，请稍后重试。")
         finally:
             self._active.discard(active_key)
 
@@ -272,8 +276,8 @@ class WeChatDraftService:
         self._asset_cache[filename] = (f"{stat.st_mtime_ns}:{stat.st_size}", prepared)
         return prepared
 
-    async def _cover_media_id(self) -> tuple[str, str]:
-        prepared = await self._asset(COVER_FILENAME)
+    async def _cover_media_id(self, filename: str) -> tuple[str, str]:
+        prepared = await self._asset(filename)
         cache_key = f"{self.app_id}:{hashlib.sha256(prepared.data).hexdigest()}"
         async with self._cover_lock:
             existing = await self._cached_cover(cache_key)
@@ -292,7 +296,7 @@ class WeChatDraftService:
                     raise
                 await asyncio.sleep(_RETRY_DELAY_SECONDS)
 
-    async def _process_article(self, api, article: SourceArticle, job_key: str) -> _Outcome:
+    async def _process_article(self, api, article: SourceArticle, job_key: str, article_key: str) -> _Outcome:
         outcome = _Outcome(article.ordinal, article.title)
         try:
             try:
@@ -301,33 +305,45 @@ class WeChatDraftService:
                 outcome.reason = "润色建议会改变数字、链接或引语，已拒绝本篇"
                 return outcome
             outcome.warnings = edited.warnings
-            title = final_title(edited.title)
+            title = final_title(edited.title, quick_news=article.quick_news)
             validate_article_fields(title, edited.digest)
             original_title = edited.title.strip()
-            if title != TITLE_PREFIX + original_title:
+            if title != (TITLE_PREFIX if article.quick_news else "") + original_title:
                 if not any(isinstance(block, TextBlock) and original_title in block.text for block in edited.blocks):
                     edited = replace(edited, blocks=(TextBlock(original_title), *edited.blocks))
                 outcome.warnings += ("标题已缩短，原标题保留在正文",)
 
+            cover_filename = COVER_FILENAME
+            if not article.quick_news and (self.asset_dir / GENERAL_COVER_FILENAME).is_file():
+                cover_filename = GENERAL_COVER_FILENAME
+            prepared_images = {}
+            for index, image in enumerate(article.images, 1):
+                try:
+                    async with self._image_slots:
+                        raw = await self.reader.read(api, image)
+                        prepared_images[image.ref] = await asyncio.to_thread(
+                            prepare_image, raw, image.name or "image", attachment=bool(image.attachment_scope),
+                        )
+                except MediaError as exc:
+                    raise MediaError(f"第 {index} 张配图：{exc}") from exc
+
             cover_id = cover_key = ""
             for draft_attempt in range(2):
                 try:
-                    cover_id, cover_key = await self._cover_media_id()
+                    cover_id, cover_key = await self._cover_media_id(cover_filename)
                     image_urls: dict[str, str] = {}
                     uploaded: dict[str, str] = {}
-                    for image in article.images:
-                        raw = await self.reader.read(api, image)
-                        prepared = await asyncio.to_thread(prepare_image, raw, image.name or "image")
+                    for ref, prepared in prepared_images.items():
                         digest = hashlib.sha256(prepared.data).hexdigest()
                         url = uploaded.get(digest)
                         if url is None:
                             url = await self._upload_image(self.api.upload_image, prepared)
                             uploaded[digest] = url
-                        image_urls[image.ref] = url
+                        image_urls[ref] = url
                     tail_name = TAIL_FILENAMES[edited.tail_theme]
                     tail = await self._asset(tail_name)
                     tail_url = await self._upload_image(self.api.upload_image, tail)
-                    content = render_article(edited, image_urls, tail_url)
+                    content = render_article(edited, image_urls, tail_url, quick_news=article.quick_news)
                     validate_content(content)
                     payload = draft_article(title, edited.digest, content, cover_id)
                     break
@@ -342,17 +358,17 @@ class WeChatDraftService:
 
             cover_refreshed = False
             for draft_attempt in range(_MAX_RETRIES + 1):
-                await self._set_article_status(job_key, article.ordinal, "creating")
+                await self._set_article_status(job_key, article_key, "creating")
                 try:
                     media_id = await self.api.add_draft(payload)
                 except asyncio.CancelledError:
                     raise
                 except WeChatOutcomeUnknown:
-                    await self._set_article_status(job_key, article.ordinal, "unknown")
+                    await self._set_article_status(job_key, article_key, "unknown")
                     outcome.reason = UNKNOWN_DRAFT_TEXT
                     return outcome
                 except WeChatError as exc:
-                    await self._set_article_status(job_key, article.ordinal, "failed")
+                    await self._set_article_status(job_key, article_key, "failed")
                     rejected = exc.stage == "draft_add" and isinstance(exc.code, int)
                     if draft_attempt == _MAX_RETRIES or not (rejected or _temporary_wechat_error(exc)):
                         outcome.reason = _wechat_error_message(exc)
@@ -360,12 +376,12 @@ class WeChatDraftService:
                     await asyncio.sleep(_RETRY_DELAY_SECONDS)
                     if rejected and exc.code == 40007 and cover_key and not cover_refreshed:
                         await self._forget_cover(cover_key)
-                        cover_id, cover_key = await self._cover_media_id()
+                        cover_id, cover_key = await self._cover_media_id(cover_filename)
                         payload["thumb_media_id"] = cover_id
                         cover_refreshed = True
                     continue
                 try:
-                    await self._set_article_status(job_key, article.ordinal, "done", media_id=media_id)
+                    await self._set_article_status(job_key, article_key, "done", media_id=media_id)
                 except OSError as exc:
                     self.log.warning(f"公众号草稿 ID 保存失败 ({type(exc).__name__})")
                 outcome.ok = True
@@ -378,7 +394,7 @@ class WeChatDraftService:
         except (MediaError, RenderError, _ArticleFailure) as exc:
             outcome.reason = str(exc) or "内容处理失败"
         except Exception as exc:
-            self.log.warning(f"公众号快讯单篇处理失败 ({type(exc).__name__})")
+            self.log.warning(f"公众号草稿单篇处理失败 ({type(exc).__name__})")
             outcome.reason = "内容处理失败，请稍后重试"
         return outcome
 

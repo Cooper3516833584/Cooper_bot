@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import tomllib
 from urllib.parse import urlparse
 from dataclasses import dataclass
@@ -145,18 +146,6 @@ class KimiRuntimeInfo:
 
 
 @dataclass(frozen=True)
-class KimiCapabilityReport:
-    cli_available: bool
-    version: str
-    protocol_ok: bool
-    public_policy_static_ok: bool
-    public_forbidden_tools_blocked: bool
-    public_websearch_ready: bool
-    admin_bash_ready: bool
-    errors: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class KimiRunRequest:
     prompt: str
     profile: str
@@ -232,6 +221,75 @@ def load_kimi_settings() -> KimiSettings:
         allow_group_computer=bool(config.AI_KIMI_ALLOW_GROUP_COMPUTER),
         feishu_enabled=bool(config.AI_FEISHU_ENABLED),
     )
+
+
+def sync_kimi_dashscope_key(profile: KimiProfile, model_override: str, base_url: str, api_key: str) -> None:
+    """Sync the key only for a profile whose selected model uses the bot's DashScope endpoint."""
+    path = profile.home / "config.toml"
+    try:
+        original = path.read_bytes()
+    except FileNotFoundError:
+        return
+    text = original.decode("utf-8")
+    data = tomllib.loads(text)
+    models = data.get("models", {})
+    if not isinstance(models, dict):
+        raise ValueError("Invalid Kimi models table")
+    model_name = model_override or data.get("default_model")
+    model = models.get(model_name) if isinstance(model_name, str) else None
+    if not isinstance(model, dict) or model.get("provider") != "dashscope":
+        return
+    providers = data.get("providers", {})
+    provider = providers.get("dashscope") if isinstance(providers, dict) else None
+    if not isinstance(provider, dict):
+        raise ValueError("Missing DashScope provider")
+    provider_url = provider.get("base_url")
+    endpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    if not (
+        api_key and base_url.rstrip("/") == endpoint
+        and isinstance(provider_url, str) and provider_url.rstrip("/") == endpoint
+    ):
+        raise ValueError("DashScope endpoint or API key missing or mismatched")
+    if provider.get("api_key") == api_key:
+        return
+    if path.is_symlink():
+        raise ValueError("Cannot synchronize a linked Kimi config")
+
+    header = re.search(
+        r"""(?m)^[ \t]*\[[ \t]*providers[ \t]*\.[ \t]*(?:dashscope|"dashscope"|'dashscope')[ \t]*\][ \t]*(?:#[^\r\n]*)?(\r?\n)""",
+        text,
+    )
+    if not header:
+        raise ValueError("Expected a DashScope provider table")
+    remainder = text[header.end():]
+    next_table = re.search(r"(?m)^[ \t]*\[", remainder)
+    end = next_table.start() if next_table else len(remainder)
+    key_literal = json.dumps(api_key, ensure_ascii=False)
+    if "api_key" in provider:
+        section, count = re.subn(
+            r"""(?m)^([ \t]*api_key[ \t]*=[ \t]*)(?:"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')(?=[ \t]*(?:#|\r?$))""",
+            lambda match: match[1] + key_literal,
+            remainder[:end],
+        )
+        if count != 1:
+            raise ValueError("Expected a single-line DashScope API key")
+        updated = text[:header.end()] + section + remainder[end:]
+    else:
+        updated = text[:header.end()] + f"api_key = {key_literal}{header[1]}" + remainder
+    provider["api_key"] = api_key
+    if tomllib.loads(updated) != data:
+        raise ValueError("DashScope key synchronization would change other settings")
+
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".config-", suffix=".tmp", delete=False) as pending:
+        pending_path = Path(pending.name)
+    try:
+        pending_path.write_bytes(updated.encode("utf-8"))
+        shutil.copymode(path, pending_path)
+        if path.read_bytes() != original:
+            raise OSError("Kimi config changed during DashScope key synchronization")
+        pending_path.replace(path)
+    finally:
+        pending_path.unlink(missing_ok=True)
 
 
 def _path_is_within(path: Path, root: Path) -> bool:
@@ -706,10 +764,6 @@ class KimiCliRunner:
     @property
     def public_security_healthy(self) -> bool:
         return self._public_security_healthy
-
-    def reset_public_security_state(self) -> None:
-        """Permit an explicit trusted re-probe after a public security fault."""
-        self._public_security_healthy = True
 
     def _profile_for(self, name: str, request_id: str = "") -> KimiProfile:
         if name == "public":

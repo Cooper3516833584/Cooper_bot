@@ -18,6 +18,7 @@ from cooper_bot.modules.ai.kimi_cli import (
     build_kimi_env,
     detect_kimi_runtime_info,
     probe_feishu_mcp_tools,
+    sync_kimi_dashscope_key,
     validate_kimi_settings,
 )
 
@@ -56,6 +57,26 @@ def _settings(tmp_path: Path, *, public_workdir: Path | None = None) -> KimiSett
         admin_enabled=False,
         allow_group_computer=False,
     )
+
+
+@pytest.mark.parametrize("source_url,target_url,source_key", [
+    ("https://api.deepseek.com/v1", "https://dashscope.aliyuncs.com/compatible-mode/v1", "native-key"),
+    ("https://dashscope.aliyuncs.com/compatible-mode/v1", "https://other.example/v1", "dashscope-key"),
+    ("https://dashscope.aliyuncs.com/compatible-mode/v1", "https://dashscope.aliyuncs.com/compatible-mode/v1", ""),
+])
+def test_dashscope_key_sync_rejects_mismatched_or_empty_source(tmp_path, source_url, target_url, source_key):
+    settings = _settings(tmp_path)
+    path = settings.public.home / "config.toml"
+    path.write_text(
+        'default_model = "chat"\n'
+        '[models.chat]\nprovider = "dashscope"\n'
+        f'[providers.dashscope]\nbase_url = "{target_url}"\napi_key = "old-key"\n',
+        encoding="utf-8",
+    )
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="endpoint or API key"):
+        sync_kimi_dashscope_key(settings.public, "", source_url, source_key)
+    assert path.read_bytes() == original
 
 
 def test_static_profile_validation_keeps_runtime_capabilities_unverified(tmp_path, monkeypatch) -> None:

@@ -14,6 +14,7 @@ import uuid
 import unicodedata
 from urllib.parse import quote
 from cooper_bot.modules.files.filesvc import FileService
+from cooper_bot.modules.files import material_search, upload_staging
 from cooper_bot.modules.logging.logsvc import LogService
 from cooper_bot.modules.handin.handinsvc import (
     HANDIN_ALLOWED_REQUIRED_SUFFIXES,
@@ -27,7 +28,7 @@ from cooper_bot.modules.handin.handinsvc import (
     required_suffix_display,
 )
 from cooper_bot.commands import is_known_explicit_command
-from cooper_bot.commands.command_services import get_handin_task_summary, list_handin_tasks_for_group, run_find_query
+from cooper_bot.commands.command_services import get_handin_task_summary, list_handin_tasks_for_group
 from cooper_bot.core.router import get_files
 from cooper_bot.core.ziputil import open_fast_zip, write_path as zip_write_path
 from cooper_bot.modules.calendar.daily_calendar import parse_calendar_date
@@ -108,8 +109,6 @@ _COUNT_NAME_SPLIT_RE = re.compile(r"[\s,，、;；/|]+")
 _COUNT_NAME_PREFIX_RE = re.compile(r"^[\d\.\)\(、\-_:：]+")
 _COUNT_END_RE = re.compile(r"^/?end[\s。.!！?？]*$", flags=re.IGNORECASE)
 _COUNT_END_CN_RE = re.compile(r"^结束[\s。.!！?？]*$")
-_FIND_GENERIC_TERMS = {"课本", "教材", "资料", "题库", "试卷"}
-_FIND_SUBJECT_SHORT_TERMS = {"数电", "模电", "高数", "大物", "数理方程"}
 
 
 def _strip_text_companion_cq_segments(text: str) -> str:
@@ -890,6 +889,8 @@ async def reply(
     async def _send_once():
         if send_scene == "group" and send_group_id is not None:
             return await api.send_group_msg(send_group_id, text)
+        if force_private_user_id == ctx.user_id and getattr(ctx, "_qq_recovered_confirmation", False) and ctx.group_id:
+            return await api.send_private_msg(send_user_id, text, group_id=ctx.group_id)
         return await api.send_private_msg(send_user_id, text)
 
     target = f"g:{send_group_id}" if send_scene == "group" and send_group_id is not None else f"u:{send_user_id}"
@@ -1796,94 +1797,6 @@ def _parse_find_args(rest: str, filesvc: FileService) -> Tuple[str, Optional[str
     return s, None
 
 
-def _path_identity_key(p: Path) -> str:
-    try:
-        return str(p.resolve()).casefold()
-    except (OSError, RuntimeError):
-        return str(p).casefold()
-
-
-def _split_find_scope_parts(in_dir: Optional[str]) -> Optional[List[str]]:
-    raw = str(in_dir or "").strip().replace("\\", "/").strip("/")
-    if not raw:
-        return []
-    parts: List[str] = []
-    for seg in raw.split("/"):
-        piece = seg.strip()
-        if not piece or piece == ".":
-            continue
-        if piece == "..":
-            return None
-        parts.append(piece)
-    return parts
-
-
-def _semantic_merge_allowed_for_in_dir(in_dir: Optional[str]) -> bool:
-    parts = _split_find_scope_parts(in_dir)
-    if parts is None:
-        return False
-    if not parts:
-        return True
-    lower = [x.lower() for x in parts]
-    return len(lower) >= 2 and lower[0] == "public" and lower[1] == "textbook_and_material"
-
-
-def _semantic_filter_base_for_in_dir(in_dir: Optional[str]) -> Optional[Path]:
-    parts = _split_find_scope_parts(in_dir)
-    if not parts:
-        return None
-    lower = [x.lower() for x in parts]
-    if len(lower) < 2 or lower[0] != "public" or lower[1] != "textbook_and_material":
-        return None
-    base = DATA_DIR / "public" / "textbook_and_material"
-    for seg in parts[2:]:
-        base = base / seg
-    return base
-
-
-def _filter_paths_under_base(paths: List[Path], base: Optional[Path]) -> List[Path]:
-    if not base:
-        return list(paths)
-    try:
-        base_res = base.resolve()
-    except (OSError, RuntimeError):
-        base_res = base
-    out: List[Path] = []
-    for p in paths:
-        try:
-            p_res = p.resolve()
-        except (OSError, RuntimeError):
-            p_res = p
-        try:
-            p_res.relative_to(base_res)
-        except (OSError, RuntimeError, ValueError):
-            continue
-        out.append(p_res)
-    return out
-
-
-def _merge_find_hits(primary_hits: List[Path], semantic_hits: List[Path]) -> Tuple[List[Path], List[bool]]:
-    merged: List[Path] = []
-    semantic_flags: List[bool] = []
-    seen = set()
-    for p in primary_hits:
-        k = _path_identity_key(p)
-        if k in seen:
-            continue
-        seen.add(k)
-        merged.append(p)
-        semantic_flags.append(False)
-    semantic_seen = set()
-    for p in semantic_hits:
-        k = _path_identity_key(p)
-        if k in semantic_seen:
-            continue
-        semantic_seen.add(k)
-        merged.append(p)
-        semantic_flags.append(True)
-    return merged, semantic_flags
-
-
 def _parse_semantic_find_query(rest: str) -> Optional[str]:
     """Parse `/find "需求"` style semantic query.
     Supports English/Chinese single and double quotes.
@@ -1911,65 +1824,6 @@ def _parse_semantic_find_query(rest: str) -> Optional[str]:
         return None
     q = s[1:end].strip()
     return q or None
-
-
-def _is_brief_or_generic_find_query(query: str) -> bool:
-    q = str(query or "").strip()
-    if not q:
-        return False
-    compact = re.sub(r"\s+", "", q).lower()
-    if compact in _FIND_GENERIC_TERMS or compact in _FIND_SUBJECT_SHORT_TERMS:
-        return True
-    parts = [x for x in re.split(r"[\s,，、/|]+", q) if x]
-    if len(parts) == 1 and len(compact) <= 2:
-        return True
-    if len(parts) <= 2:
-        normalized_parts = [re.sub(r"\s+", "", p).lower() for p in parts]
-        if normalized_parts and all((p in _FIND_GENERIC_TERMS or p in _FIND_SUBJECT_SHORT_TERMS) for p in normalized_parts):
-            return True
-    return False
-
-
-def _build_find_guidance_message(query: str = "", no_result: bool = False) -> str:
-    compact = re.sub(r"\s+", "", str(query or "")).lower()
-    if _is_brief_or_generic_find_query(query):
-        if ("数电" in compact) or ("数字电子" in compact):
-            return (
-                "提示：你也可以把需求说得更具体一些，结果通常会更准。\n"
-                "例如：\n"
-                "/find 数字电子技术教材\n"
-                "/find 数电实验报告模板\n"
-                "/find 数电期末复习题及答案"
-            )
-        if ("高数" in compact) or ("高等数学" in compact):
-            return (
-                "提示：你也可以把需求说得更具体一些，结果通常会更准。\n"
-                "例如：\n"
-                "/find 高等数学教材同济版\n"
-                "/find 高数期末复习重点总结\n"
-                "/find 适合考试复习的高数题库"
-            )
-        return (
-            "提示：你也可以把需求说得更具体一些，结果通常会更准。\n"
-            "例如：\n"
-            "/find 数字电子技术教材\n"
-            "/find 数电实验报告模板\n"
-            "/find 适合考试复习的高数题库"
-        )
-    if no_result:
-        return (
-            "你也可以换一种更自然、更具体的说法试试，例如：\n"
-            "/find 数字电子技术教材\n"
-            "/find 期末复习用的数电资料\n"
-            "/find 带答案的数理方程课后题"
-        )
-    return (
-        "提示：/find 支持直接描述需求，越具体通常越准确。\n"
-        "例如：\n"
-        "/find 数字电子技术教材\n"
-        "/find 期末复习用的高数资料\n"
-        "/find 带答案的数理方程习题"
-    )
 
 
 def _format_ai_chat_at_text(data: dict) -> str:
@@ -2922,6 +2776,8 @@ def _stage_for_napcat(
     - send_name: 展示给 QQ 的文件名（可选择是否 ASCII 化）
     - msg: 失败原因/补充说明
     """
+    marker = None
+    staged = False
     try:
         mirror_dir: Optional[Path] = None
         if ctx.scene == "group":
@@ -2941,6 +2797,7 @@ def _stage_for_napcat(
         stem = Path(safe_base).stem
         staged_name = f"{stem}_{uuid.uuid4().hex[:10]}{suf}"
         dst = host_dir / staged_name
+        marker = upload_staging.reserve(host_dir, staged_name)
         # 拷贝到 bind mount 目录（给 NapCat 容器读取）
         # 注意：Windows + Docker Desktop 的共享目录有时会有“同步延迟”，
         # 因此这里只负责把文件落盘；真正发送失败会在 _send_file 里自动重试。
@@ -2964,10 +2821,36 @@ def _stage_for_napcat(
         if SEND_FILENAME_ASCII_SAFE:
             send_name = _sanitize_ascii_filename(send_name)
         container_path = f"{cont_dir}/{staged_name}"
+        staged = True
         return container_path, send_name, ""
     except Exception as e:
         return None, None, f"staging 失败：{e}"
+    finally:
+        if marker is not None and not staged:
+            try:
+                upload_staging.finish(marker, False)
+            except OSError:
+                if logsvc is not None:
+                    logsvc.log.warning("上传暂存清理：标记写入失败，已保留原清理期限")
+
+
 async def _send_file(api, ctx, container_path: str, name: str):
+    outcome = None
+    try:
+        outcome, detail = await _upload_staged_file(api, ctx, container_path, name)
+        return outcome, detail
+    finally:
+        try:
+            upload_staging.finish_container_upload(container_path, outcome, (
+                (UPLOAD_GROUP_CONTAINER_DIR, UPLOAD_GROUP_HOST_DIR),
+                (UPLOAD_PRIVATE_CONTAINER_DIR, UPLOAD_PRIVATE_HOST_DIR),
+            ))
+        except OSError:
+            # A bookkeeping failure must not change the upload's reported outcome.
+            pass
+
+
+async def _upload_staged_file(api, ctx, container_path: str, name: str):
     """发送文件。
     返回：(sent, detail)
     - sent: True / False / None（None=未确认回包）
@@ -4554,7 +4437,7 @@ async def _handle_explicit_command(
             lines.append("/signin HH:MM  创建签到任务（群内创建，私聊发教室时间牌照片）")
             lines.append("/memory help  查看记忆管理用法（个人权限 2 级及以上）")
             lines.append("/kick on|off|status  开启/关闭/查看本群反广告审核（仅群聊，个人权限 2 级及以上）")
-            lines.append("/wechat  引用带 #快讯# 的消息或合并转发，生成公众号草稿（个人权限 2 级及以上）")
+            lines.append("/wechat  引用文字、图文稿件或合并转发，生成公众号草稿（个人权限 2 级及以上）")
         if ctx.level >= 3:
             lines.extend([
                 "",
@@ -4801,93 +4684,28 @@ async def _handle_explicit_command(
         await reply(api, ctx, "权限不足：你当前是 0 级（游客），不能访问资料库。", logsvc)
         return
     if cmd == "find":
-        # 支持：
-        # /find 关键词
-        # /find 多词 关键词 public/子目录
-        # /find "需求"（语义检索）
+        k = conv_key(ctx)
         semantic_q = _parse_semantic_find_query(rest)
-        semantic_mode = semantic_q is not None
-        if semantic_mode:
-            kw = str(semantic_q or "").strip()
-            in_dir = None
-        else:
-            kw, in_dir = _parse_find_args(rest, filesvc)
+        kw, in_dir = (semantic_q, None) if semantic_q is not None else _parse_find_args(rest, filesvc)
+        if not kw:
+            await reply(api, ctx, "用法：/find 课程或文件名，例如 /find 数电 2023 期末", logsvc)
+            return
         try:
-            find_result = await asyncio.to_thread(
-                run_find_query,
-                filesvc=filesvc,
-                ctx=ctx,
-                keyword=kw,
-                in_dir=in_dir,
+            result = await material_search.search(
+                filesvc, ctx, kw, in_dir, aisvc, semantic_mode=semantic_q is not None,
             )
-            find_data = find_result.data if isinstance(find_result.data, dict) else {}
-            primary_hits = list(find_data.get("hits") or [])
+            text = await asyncio.to_thread(material_search.format_results, result) if result and result.hits else ""
         except Exception as e:
-            logsvc.log.exception(f"/find failed: kw={kw!r} in_dir={in_dir!r} err={e}")
+            logsvc.log.warning(f"资料检索失败：{type(e).__name__}")
             await reply(api, ctx, "搜索失败，请稍后再试。", logsvc)
             return
-
-        semantic_hits: List[Path] = []
-        if _semantic_merge_allowed_for_in_dir(in_dir) and (aisvc is not None) and aisvc.semantic_ready:
-            try:
-                semantic_hits = await aisvc.semantic_find_paths(kw, limit=10)
-            except Exception as e:
-                logsvc.log.warning(f"/find semantic supplement failed: kw={kw!r} in_dir={in_dir!r} err={e}")
-                semantic_hits = []
-            semantic_hits = _filter_paths_under_base(
-                semantic_hits,
-                _semantic_filter_base_for_in_dir(in_dir),
-            )
-        hits, semantic_flags = _merge_find_hits(primary_hits, semantic_hits)
-        k = conv_key(ctx)
-        _mark_last_find_cache(state, k, hits, kw)
-        if not hits:
-            if semantic_mode:
-                await reply(api, ctx, "没找到符合语义的文件，试试换个说法或用普通关键词 /find。", logsvc)
-            else:
-                await reply(api, ctx, "没找到匹配文件或文件夹。", logsvc)
-            await reply(api, ctx, _build_find_guidance_message(query=kw, no_result=True), logsvc)
-            return
-        exact_lines: List[str] = []
-        semantic_lines: List[str] = []
-        has_large = False
-        for i, p in enumerate(hits, 1):
-            if p.is_dir():
-                row = f"{i}. 📁 {p.name}/"
-                if semantic_flags[i - 1]:
-                    semantic_lines.append(row)
-                else:
-                    exact_lines.append(row)
-                continue
-            suffix = ""
-            try:
-                sz = int(p.stat().st_size)
-                if _is_large(sz):
-                    suffix = f" （{_fmt_mb(sz)}，大文件）"
-                    has_large = True
-            except Exception as e:
-                logsvc.log.warning(f"/find stat failed: path={p} err={e}")
-            row = f"{i}. 📄 {p.name}{suffix}"
-            if semantic_flags[i - 1]:
-                semantic_lines.append(row)
-            else:
-                exact_lines.append(row)
-        lines = ["搜索结果："]
-        if exact_lines:
-            lines.append("")
-            lines.append("【精准匹配】")
-            lines.extend(exact_lines)
-        if semantic_lines:
-            lines.append("")
-            lines.append("【智能推荐】")
-            lines.extend(semantic_lines)
-        lines.append("")
-        lines.append("用 /get 序号（如/get 1 2 3 4）获取文件；文件夹会先打包成 zip。")
-        lines.append("直接回复序号可进入目录并继续按数字下钻。")
-        if has_large:
-            lines.append("标记“大文件”的条目发送可能较慢，请耐心等待。")
-        await reply(api, ctx, "\n".join(lines), logsvc)
-        await reply(api, ctx, _build_find_guidance_message(query=kw), logsvc)
+        _mark_last_find_cache(state, k, result.hits if result else [], kw)
+        if result is None:
+            await reply(api, ctx, "指定的搜索目录不存在或当前不可访问，请核对目录。", logsvc)
+        elif not result.hits:
+            await reply(api, ctx, "没找到符合条件的资料。可尝试只搜课程名，或减少年份、类型等条件。", logsvc)
+        else:
+            await reply(api, ctx, text, logsvc)
         return
     if cmd == "get":
         k = conv_key(ctx)
@@ -4925,11 +4743,11 @@ async def _handle_explicit_command(
                     out_dir.mkdir(parents=True, exist_ok=True)
                     safe_stem = Path(_sanitize_ascii_filename(f"{src.name}.zip")).stem[:40].strip("._-") or "folder"
                     zpath = out_dir / f"{safe_stem}_{int(time.time())}_{uuid.uuid4().hex[:6]}.zip"
+                    temp_artifacts.append(zpath)
                     ok_zip, msg_zip = _zip_directory(src, zpath)
                     if not ok_zip:
                         bad_list.append(f"{idx}({src.name}:打包失败:{msg_zip})")
                         continue
-                    temp_artifacts.append(zpath)
                     prepared_items.append((idx, zpath, f"{src.name}.zip"))
                 elif src.is_file():
                     prepared_items.append((idx, src, src.name))
@@ -4948,6 +4766,7 @@ async def _handle_explicit_command(
                 out_dir = TEMP_DIR / "get_zip"
                 out_dir.mkdir(parents=True, exist_ok=True)
                 outer_zip = out_dir / f"{safe_label}_{int(time.time())}_{uuid.uuid4().hex[:6]}.zip"
+                temp_artifacts.append(outer_zip)
                 packed = 0
                 name_count: dict[str, int] = {}
                 try:
@@ -4971,7 +4790,6 @@ async def _handle_explicit_command(
                         msg += "\n失败： " + ", ".join(bad_list)
                     await reply(api, ctx, msg, logsvc)
                     return
-                temp_artifacts.append(outer_zip)
                 display_name = f"{label}.zip"
                 try:
                     await _warn_large_if_needed(api, ctx, logsvc, display_name, int(outer_zip.stat().st_size), mode="zip")
@@ -5027,10 +4845,10 @@ async def _handle_explicit_command(
                                 fb_dir = TEMP_DIR / "send_fallback"
                                 fb_dir.mkdir(parents=True, exist_ok=True)
                                 safe_stem = Path(_sanitize_ascii_filename(p.name)).stem[:40].strip("._-") or "file"
-                                zpath = fb_dir / f"{safe_stem}_{int(time.time())}.zip"
+                                zpath = fb_dir / f"{safe_stem}_{int(time.time())}_{uuid.uuid4().hex[:6]}.zip"
+                                temp_artifacts.append(zpath)
                                 with open_fast_zip(zpath) as zf:
                                     zip_write_path(zf, p, arcname=p.name)
-                                temp_artifacts.append(zpath)
                                 try:
                                     await _warn_large_if_needed(api, ctx, logsvc, zpath.name, int(zpath.stat().st_size), mode="zip")
                                 except Exception as e:
@@ -5108,6 +4926,7 @@ async def dispatch(
             ctx._qq_recovered_query = True
             await _handle_explicit_command(api, ctx, text, filesvc, logsvc, state, handin, perm, aisvc, calendar_service)
         elif replay == "confirm" and ctx.level >= 1:
+            ctx._qq_recovered_confirmation = ctx.scene == "group"
             await reply(api, ctx, "收到一条离线指令或选择。请核对当前提示后，重新发送需要执行的指令或选择。", logsvc,
                         force_private_user_id=ctx.user_id)
         return

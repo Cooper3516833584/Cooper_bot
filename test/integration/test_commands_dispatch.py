@@ -74,17 +74,10 @@ def _make_ctx(
 
 
 def _make_filesvc_stub(find_impl: Mock | None = None, list_impl: Mock | None = None):
-    find_method = find_impl or Mock(return_value=[])
-    list_method = list_impl or Mock(return_value=(True, "目录内容："))
-    return SimpleNamespace(
-        roots=[
-            SimpleNamespace(name="public"),
-            SimpleNamespace(name="friend"),
-            SimpleNamespace(name="admin"),
-        ],
-        find=find_method,
-        list_dir=list_method,
-    )
+    service = commands.FileService()
+    service.find = find_impl or Mock(return_value=[])
+    service.list_dir = list_impl or Mock(return_value=(True, "目录内容："))
+    return service
 
 
 @pytest.fixture
@@ -375,6 +368,40 @@ async def test_command_find_dispatch(tmp_data_dirs: dict, dispatch_harness) -> N
     assert find_mock.call_args.kwargs["in_dir"] is None
     assert target in state.last_find[commands.conv_key(ctx)]
     assert any("find_dispatch_hit.txt" in one["text"] for one in dispatch_harness.messages)
+
+
+@pytest.mark.asyncio
+async def test_find_sends_every_result_in_one_reply_and_get_uses_latest_search(tmp_data_dirs, dispatch_harness, monkeypatch):
+    root = Path(tmp_data_dirs["public_dir"])
+    old = [root / f"old_{i:03d}.txt" for i in range(120)]
+    fresh = root / "fresh.txt"
+    for path in [*old, fresh]:
+        path.write_text("sample", encoding="utf-8")
+    filesvc = _make_filesvc_stub(find_impl=Mock(side_effect=[old, [fresh]]))
+    ctx = _make_ctx(scene="group", level=1)
+    state = commands.BotState()
+    args = dict(api=SimpleNamespace(), ctx=ctx, evt={"post_type": "message", "message_type": "group"},
+                filesvc=filesvc, logsvc=_DummyLogService(), state=state, handin=Mock(), perm=Mock(), aisvc=None)
+    await commands.dispatch(text="/find old", **args)
+    assert len(dispatch_harness.messages) == 1
+    first = dispatch_harness.messages[0]["text"]
+    assert "共 120 条" in first
+    for number, path in enumerate(old, 1):
+        assert f"{number}. 📄 {path.name}" in first
+    assert state.last_find[commands.conv_key(ctx)] == old
+
+    def stage_file(_ctx, path, **_kwargs):
+        return "/unused", path.name, ""
+
+    stage = Mock(side_effect=stage_file)
+    monkeypatch.setattr(commands, "_stage_for_napcat", stage)
+    monkeypatch.setattr(commands, "_send_file", AsyncMock(return_value=(True, "")))
+    await commands.dispatch(text="/get 120", **args)
+    assert stage.call_args.args[1] == old[-1]
+
+    await commands.dispatch(text="/find fresh", **args)
+    await commands.dispatch(text="/get 1", **args)
+    assert stage.call_args.args[1] == fresh
 
 
 @pytest.mark.asyncio

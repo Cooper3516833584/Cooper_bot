@@ -6,7 +6,8 @@ import hashlib
 import json
 import re
 
-from cooper_bot.modules.ai.message_context import message_segments, request_message_id
+from cooper_bot.modules.ai.message_context import message_id, message_segments, request_message_id, session_key_from_onebot_event
+from cooper_bot.modules.ai.quote_context import _verified_event
 
 
 MAX_DEPTH = 5
@@ -33,6 +34,8 @@ class ImageRef:
     file_id: str = ""
     path: str = ""
     name: str = ""
+    attachment_scope: str = ""
+    file_size: str = ""
 
     def fingerprint(self) -> str:
         """Stable-enough source identity for a forwarded image."""
@@ -57,6 +60,8 @@ class SourceArticle:
     ordinal: int
     title: str
     blocks: tuple[Block, ...]
+    quick_news: bool = True
+    state_key: str = ""
 
     @property
     def plain_text(self) -> str:
@@ -87,6 +92,7 @@ class Extraction:
 class _Event:
     kind: str
     value: object
+    node: int = 0
 
 
 @dataclass
@@ -98,21 +104,21 @@ class _Collector:
     images: int = 0
     complete: bool = True
     saw_forward: bool = False
+    attachment_scope: str = ""
 
-    def add_text(self, text: str) -> None:
+    def add_text(self, text: str, node: int) -> None:
         if not text:
             return
         if self.text_chars + len(text) > MAX_TEXT:
             self.complete = False
             return
         self.text_chars += len(text)
-        self.events.append(_Event("text", text))
+        self.events.append(_Event("text", text, node))
 
-    def add_image(self, segment: dict) -> None:
+    def add_image(self, data: dict, node: int, *, attachment: bool = False) -> None:
         if self.images >= MAX_IMAGES:
             self.complete = False
             return
-        data = segment.get("data") if isinstance(segment.get("data"), dict) else {}
         self.images += 1
         self.events.append(_Event("image", ImageRef(
             ref=str(self.images),
@@ -120,8 +126,10 @@ class _Collector:
             file=str(data.get("file") or ""),
             file_id=str(data.get("file_id") or data.get("file_unique") or ""),
             path=str(data.get("path") or ""),
-            name=str(data.get("name") or ""),
-        )))
+            name=str(data.get("name") or data.get("file_name") or (data.get("file") if attachment else "") or ""),
+            attachment_scope=self.attachment_scope if attachment else "",
+            file_size=str(data.get("file_size") or "") if attachment else "",
+        ), node))
 
 
 def _response_data(response: object) -> object | None:
@@ -141,20 +149,29 @@ def _source_segments(source: dict) -> list[dict]:
     return message_segments(message, source.get("raw_message", ""))
 
 
-async def _expand_segments(api, segments: list[dict], *, depth: int, ancestors: frozenset[str], collector: _Collector) -> None:
+async def _expand_segments(api, segments: list[dict], *, depth: int, ancestors: frozenset[str],
+                           collector: _Collector, node_number: int = 0) -> None:
     for segment in segments:
         if not isinstance(segment, dict):
             continue
         kind = str(segment.get("type") or "").lower()
         data = segment.get("data") if isinstance(segment.get("data"), dict) else {}
         if kind == "text":
-            collector.add_text(str(data.get("text") or ""))
+            collector.add_text(str(data.get("text") or ""), node_number)
             continue
         if kind == "image":
-            collector.add_image(segment)
+            collector.add_image(data, node_number)
             continue
+        if kind == "file" and collector.attachment_scope and data.get("file_id"):
+            name = str(data.get("name") or data.get("file_name") or data.get("file") or "")
+            if name.lower().endswith((".jpg", ".jpeg", ".png")):
+                collector.add_image(data, node_number, attachment=True)
+                continue
         if kind in _UNSUPPORTED:
-            collector.events.append(_Event("unsupported", kind))
+            collector.events.append(_Event("unsupported", kind, node_number))
+            continue
+        if kind in {"json", "xml"}:
+            collector.events.append(_Event("other", kind, node_number))
             continue
         if kind != "forward":
             continue
@@ -189,27 +206,36 @@ async def _expand_segments(api, segments: list[dict], *, depth: int, ancestors: 
                 continue
             await _expand_segments(
                 api, _source_segments(inner), depth=depth + 1,
-                ancestors=ancestors | ({fid} if fid else set()), collector=collector,
+                ancestors=ancestors | ({fid} if fid else set()), collector=collector, node_number=collector.nodes,
             )
             if not collector.complete:
                 return
 
 
-async def collect_quoted_forward(api, quoted_id: str | int) -> tuple[list[_Event], bool, str]:
-    """Read a tagged message or all nodes in its merged forward in order."""
+async def collect_quoted_forward(api, quoted_id: str | int, *, command_event: dict | None = None
+                                 ) -> tuple[list[_Event], bool, str]:
+    """Read a quoted message or all nodes in its merged forward in order."""
     lookup_id = request_message_id(quoted_id) or quoted_id
     response = await api.call("get_msg", {"message_id": lookup_id}, timeout=10)
     data = _response_data(response)
     if not isinstance(data, dict):
         raise ForwardContentError("无法读取被引用的消息")
+    scope = ""
+    if command_event is not None:
+        scope = session_key_from_onebot_event(command_event)
+        if (not scope or message_id(data.get("message_id")) != message_id(quoted_id)
+                or _verified_event(data, command_event, scope, str(quoted_id)) is None):
+            raise ForwardContentError("只能排版当前会话中可核验的引用消息")
     segments = message_segments(data.get("message"), data.get("raw_message", ""))
-    collector = _Collector()
+    collector = _Collector(attachment_scope=scope)
     forwards = [segment for segment in segments if isinstance(segment, dict)
                 and str(segment.get("type") or "").lower() == "forward"]
     await _expand_segments(api, forwards or segments, depth=0, ancestors=frozenset(), collector=collector)
     if not collector.complete:
         raise ForwardContentError("引用内容读取不完整或超出处理上限")
-    if not forwards and not any(event.kind == "text" and QUICK_TAG.search(event.value) for event in collector.events):
+    if command_event is None and not forwards and not any(
+        event.kind == "text" and QUICK_TAG.search(event.value) for event in collector.events
+    ):
         raise ForwardContentError("请引用带 #快讯# 的消息或合并转发")
     identity = []
     for event in collector.events:

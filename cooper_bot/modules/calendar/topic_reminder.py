@@ -39,8 +39,9 @@ def _stamp(value):
     return datetime.fromtimestamp(value / 1000, TZ)
 
 
-def render_reports(records, now, members, ministers):
+def render_reports(records, now, members, ministers, minister_labels=None):
     now = now.astimezone(TZ)
+    labels = minister_labels if isinstance(minister_labels, dict) else {}
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     recent_start = (now - timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
     established, completed, undated = set(), set(), set()
@@ -81,7 +82,7 @@ def render_reports(records, now, members, ministers):
     lines.append("💡 请各位成员关注选题进度，合理安排时间，确保按时推进。")
     minister_text = ("📊 【部长选题创建统计】\n"
                      f"🗓️ {recent_start:%Y年%m月%d日}—{now:%Y年%m月%d日 %H:%M}（北京时间）\n"
-                     + "\n".join(f"{name}：{count}篇" for name, count in counts.items())
+                     + "\n".join(f"{labels.get(name, name)}：{count}篇" for name, count in counts.items())
                      + "\n💪 各位部长继续加油，保持选题产出节奏！")
     totals_text = f"山下已累计完成选题{completed_count}个，进行中{in_progress_count}个"
     return ["\n".join(lines), minister_text, totals_text]
@@ -244,9 +245,13 @@ class TopicReminderService:
             if not isinstance(names, list) or not names or any(not isinstance(n, str) or not n.strip() for n in names):
                 raise ValueError("invalid topic roster")
             rosters.append(list(dict.fromkeys(n.strip() for n in names)))
+        raw_labels = cfg.get("minister_labels")
+        labels = {key.strip(): value.strip() for key, value in raw_labels.items()
+                  if isinstance(key, str) and isinstance(value, str) and key.strip() and value.strip()} \
+            if isinstance(raw_labels, dict) else {}
         if records is None:
             records = await self._read_records(cfg)
-        return render_reports(records, now, *rosters)
+        return render_reports(records, now, *rosters, minister_labels=labels)
 
     async def _group_mentions(self, api, group_id, member_qq, reviewers):
         try:
@@ -255,6 +260,10 @@ class TopicReminderService:
         except Exception:
             rows = None
         present = {positive_id(row.get("user_id")) for row in rows if isinstance(row, dict)} if isinstance(rows, list) else set()
+        if not present:
+            # 群成员列表取不到（典型场景：NapCat 刚重启还没缓存）时退回配置，别让整批 @ 悄悄掉光
+            mapped = {name: uid for name, uid in member_qq.items() if positive_id(uid)} if isinstance(member_qq, dict) else {}
+            return mapped, tuple(reviewers) if reviewers else None
         mapped = {name: uid for name, uid in member_qq.items() if positive_id(uid) in present} if isinstance(member_qq, dict) else {}
         filtered = tuple(uid if uid in present else None for uid in reviewers) if reviewers else None
         return mapped, filtered

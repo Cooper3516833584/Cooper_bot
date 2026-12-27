@@ -358,6 +358,21 @@ async def test_search_addendum_rejects_other_university_even_if_model_selects_it
     api.send_private_msg.assert_awaited_once_with(99, f"【疑似投稿】热水供应提醒\n{draft}")
 
 
+@pytest.mark.parametrize("evidence,expected", [
+    ("孙志洋到华中科技大学调研，校党委书记和校长参加活动。", False),
+    ("平台确认已将该篇华中科技大学调研笔记设为不可见，处置期限为七天。", True),
+])
+async def test_search_addendum_requires_evidence_about_the_post_moderation(runner, evidence, expected):
+    svc, _ = runner
+    url = "https://example.org/hust-report"
+    svc.gateway.search_web.return_value = [{"title": "华中科技大学调研报道", "snippet": evidence, "url": url}]
+    svc.gateway.chat.return_value = json.dumps({
+        "source": 1, "event_anchor": "华中科技大学", "evidence": evidence, "addition": f"据报道，{evidence}",
+    })
+    addendum = await svc._search_addendum("华中科技大学调研相关笔记被平台处置", "群聊截图显示笔记被设为不可见。")
+    assert addendum == ((f"据报道，{evidence}", url) if expected else None)
+
+
 async def test_search_addendum_accepts_evidence_from_the_same_wechat_article(runner):
     svc, _ = runner
     url = "https://mp.weixin.qq.com/s/notice"

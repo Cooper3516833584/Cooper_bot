@@ -40,7 +40,6 @@ def test_observer_failure_does_not_make_self_events_dispatchable(monkeypatch):
 @pytest.mark.asyncio
 async def test_ws_observes_before_routing_skips_self_and_rebinds_ack_after_reconnect(monkeypatch):
     service = _service()
-    service.load_kimi_capability_cache = AsyncMock(return_value=SimpleNamespace(public_forbidden_tools_blocked=True))
     service.bootstrap_sync = AsyncMock()
     service.bootstrap_post_startup_sync = AsyncMock()
     completed = [asyncio.Event(), asyncio.Event()]
@@ -170,7 +169,6 @@ async def test_restarted_ws_routes_new_offline_command_but_never_reruns_answered
 
     service = _service()
     service.message_history = MessageHistoryService(store=RecoveryStore(path))
-    service.load_kimi_capability_cache = AsyncMock(return_value=SimpleNamespace(public_forbidden_tools_blocked=True))
     service.bootstrap_sync = AsyncMock()
     service.bootstrap_post_startup_sync = AsyncMock()
     monkeypatch.setattr(client.websockets, "connect", lambda *args, **kw: ReplayWS())
@@ -187,6 +185,83 @@ async def test_restarted_ws_routes_new_offline_command_but_never_reruns_answered
         )
     await client._POST_SYNC_TASK
     assert seen == [("missed", "query"), ("sensitive", "confirm")]
+
+
+@pytest.mark.asyncio
+async def test_http_recovery_uses_each_reconnect_cutoff_without_replaying_live_message(tmp_path, monkeypatch):
+    clock = [11000]
+    monkeypatch.setattr("time.time", lambda: clock[0])
+    begin, reconnected, complete = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    service = _service()
+    service.message_history = MessageHistoryService(store=RecoveryStore(tmp_path / "recover.sqlite3"))
+    await service.message_history.store.coverage(90001, "group:20001")
+    clock[0] = 11100
+    service.bootstrap_sync = AsyncMock()
+    service.bootstrap_post_startup_sync = AsyncMock()
+    boundaries = []
+    dispatched = []
+
+    class WS:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def __aiter__(self):
+            await asyncio.wait_for(begin.wait(), 5)
+            yield json.dumps({"post_type": "meta_event", "meta_event_type": "heartbeat", "status": {"online": False}})
+            clock[0] = 11200
+            yield json.dumps({"post_type": "meta_event", "meta_event_type": "heartbeat", "status": {"online": True}})
+            reconnected.set()
+            await asyncio.wait_for(complete.wait(), 5)
+            raise asyncio.CancelledError
+
+    async def scan(_api, _history, groups, peers, route, _log, *, upper):
+        assert groups == [20001] and peers == []
+        boundaries.append(upper)
+        if len(boundaries) == 1:
+            begin.set()
+            await asyncio.wait_for(reconnected.wait(), 5)
+            older = event(mid="before", message="/ping")
+            older["time"] = upper - 2
+            await route(older, upper)
+            live = event(mid="after", message="/ping")
+            live["time"] = upper + 1
+            await route(live, upper)
+        elif len(boundaries) < 6:
+            from cooper_bot.modules.history.offline_sync import RecoveryRound
+            return RecoveryRound(False, continuing=True)
+        else:
+            missed_again = event(mid="second", message="/ping")
+            missed_again["time"] = upper - 2
+            await route(missed_again, upper)
+            complete.set()
+        return True
+
+    async def dispatch(**kwargs):
+        row = kwargs["evt"]
+        dispatched.append((row["message_id"], row["_qq_replayed"]))
+
+    async def scheduler(*_):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(client.websockets, "connect", lambda *args, **kw: WS())
+    monkeypatch.setattr(client, "recover_scopes", scan)
+    monkeypatch.setattr(client, "dispatch", dispatch)
+    monkeypatch.setattr(client, "_POST_SYNC_TASK", None)
+    monkeypatch.setattr(client, "QQ_RECOVERY_GROUP_IDS", "20001")
+    monkeypatch.setattr(client, "QQ_RECOVERY_PRIVATE_IDS", "")
+    with pytest.raises(asyncio.CancelledError):
+        await client._run_bot_loop(
+            aisvc=service, vision_skill=None, filesvc=SimpleNamespace(build_find_index=lambda: {}), state=client.BotState(),
+            perm=SimpleNamespace(get_level=lambda _: 1, touch_group_speaker=Mock()),
+            handin=SimpleNamespace(scheduler_loop=scheduler), calendar_service=SimpleNamespace(scheduler_loop=scheduler),
+            email_notify_service=SimpleNamespace(scheduler_loop=scheduler),
+        )
+    await client._POST_SYNC_TASK
+    assert boundaries == [11100, 11200, 11200, 11200, 11200, 11200]
+    assert dispatched == [("before", "query"), ("second", "query")]
 
 
 @pytest.mark.asyncio

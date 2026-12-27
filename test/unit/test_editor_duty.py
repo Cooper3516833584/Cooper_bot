@@ -51,6 +51,63 @@ def api():
     )
 
 
+@pytest.fixture
+def announcement_service(service):
+    config = service._config()
+    config["daily_editor_announcement"] = True
+    service.config_path.write_text(json.dumps(config), encoding="utf-8")
+    for platform, anchor_editor, rotation in (
+        ("xiaohongshu", "C", [{"name": "A", "qq": 51}, {"name": "B", "qq": 52}, {"name": "C", "qq": 53}]),
+        ("wechat", "A", [{"name": "A", "qq": 61}, {"name": "B", "qq": 62}]),
+    ):
+        service.config_path.with_name(f"{platform}_duty_roster.json").write_text(json.dumps({
+            "anchor_monday": "2026-10-19", "anchor_editor": anchor_editor, "rotation": rotation,
+        }), encoding="utf-8")
+    return service
+
+
+async def test_daily_editor_announcement_sends_three_mentions_once_across_restart(announcement_service, api):
+    service = announcement_service
+    cfg = service._config()
+    cfg["editor_overrides"] = {DAY.isoformat(): "44"}
+    service.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    now = datetime(2026, 10, 20, 8, 0, tzinfo=_TZ)
+    await service.announce_today(api, now.replace(hour=7, minute=59))
+    api.send_group_msg.assert_not_awaited()
+    await service.announce_today(api, now)
+    restarted = EditorDutyService(service.log, config_path=service.config_path, state_path=service.state_path)
+    await restarted.announce_today(api, now.replace(minute=10))
+    api.send_group_msg.assert_awaited_once_with(
+        GROUP_ID, "今日QQ编辑[CQ:at,qq=44]\n今日小红书编辑[CQ:at,qq=53]\n今日微信编辑[CQ:at,qq=61]",
+    )
+
+
+async def test_daily_editor_announcement_rotates_on_monday_and_handles_empty_qq_shift(announcement_service, api):
+    for shift, xiaohongshu, wechat in (
+        (date(2026, 10, 25), 53, 61), (date(2026, 10, 26), 51, 62), (date(2026, 11, 2), 52, 61),
+    ):
+        await announcement_service.announce_today(api, datetime(shift.year, shift.month, shift.day, 8, 15, tzinfo=_TZ))
+        api.send_group_msg.assert_awaited_once_with(
+            GROUP_ID, f"今日QQ编辑：暂无排班\n今日小红书编辑[CQ:at,qq={xiaohongshu}]\n今日微信编辑[CQ:at,qq={wechat}]",
+        )
+        api.send_group_msg.reset_mock()
+    await announcement_service.announce_today(api, datetime(2026, 11, 3, 8, 30, tzinfo=_TZ))
+    api.send_group_msg.assert_not_awaited()
+
+
+async def test_daily_editor_announcement_only_targets_opted_in_main_group(announcement_service, api):
+    service = announcement_service
+    replica = EditorDutyService(service.log, config_path=service.config_path, group_id=GROUP_ID + 1)
+    now = datetime(2026, 10, 20, 8, 0, tzinfo=_TZ)
+    await replica.announce_today(api, now)
+    cfg = service._config()
+    del cfg["daily_editor_announcement"]
+    service.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    await service.announce_today(api, now)
+    api.get_group_member_list.assert_not_awaited()
+    api.send_group_msg.assert_not_awaited()
+
+
 @pytest.mark.parametrize("card,day,expected", [
     ("QQ周二S-甲", DAY, True), ("qq周二s-甲", DAY, True),
     ("QQ周二D-乙", DAY, False), ("QQ周二SD-甲", DAY, True),
@@ -76,6 +133,11 @@ def api():
     ("QQ周一S-甲", date(2026, 10, 12), False),
     ("QQ周一S-甲", date(2026, 10, 19), True),
     ("QQ周一D-甲", date(2026, 10, 19), False),
+    ("深度内容/周二-S-甲", DAY, True), ("周二-甲-S", DAY, True),
+    ("QQ周二-S-甲", date(2026, 10, 27), False),
+    ("深度内容-周二-D-甲", DAY, False),
+    ("周二-甲", DAY, False), ("S-深度内容-甲", DAY, False),
+    ("周日-甲-S", DAY, False),
 ])
 def test_roster_week_and_weekday(card, day, expected):
     assert editor_on_duty(card, day, date(2026, 10, 12)) is expected

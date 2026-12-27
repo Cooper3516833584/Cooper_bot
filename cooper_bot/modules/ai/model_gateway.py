@@ -16,7 +16,7 @@ provider 一览：
 
     第 1 行 DeepSeek base url    第 2 行 DeepSeek api key
     第 3 行 Embedding base url   第 4 行 Embedding api key
-    第 5、6 行保留旧 Vision 配置位置，不再默认使用
+    启用 AI_SEARCH_USE_SEPARATE_PROVIDER 时，第 5、6 行分别是搜索 base url 和 api key
 
 Vision 优先使用 VISION_* 环境变量，否则复用 DeepSeek 凭据；缺行按空字符串补齐。
 """
@@ -52,6 +52,7 @@ KIND_VISION = "openai_compat_vision"
 DEFAULT_CHAT_MODEL = "deepseek-flash"
 DEFAULT_EMBED_MODEL = "BAAI/bge-m3"
 DEFAULT_VISION_MODEL = "deepseek-flash"
+DASHSCOPE_KIMI_K3_1_PRO = "kimi-k3.1-pro"
 
 REASONING_EFFORT_HIGH = "high"
 
@@ -85,7 +86,7 @@ def read_api_key_lines(api_key_path: Optional[Path] = None, log=None) -> List[st
     行序（与既有 6 行格式一致，不引入注释语法，每行都当作取值）：
         1 = deepseek base url，2 = deepseek api key，
         3 = embedding base url，4 = embedding api key，
-        5、6 = 旧 vision 凭据（保留行位，不再默认使用）。
+        5、6 = 独立搜索 base url 和 api key（仅在显式启用时使用）。
     """
     path = Path(api_key_path) if api_key_path is not None else Path(core_config.AI_API_KEY_PATH)
     try:
@@ -108,10 +109,12 @@ def build_providers(
     chat_model: str = "",
     embed_model: str = "",
     vision_model: str = "",
+    search_credentials: Optional[tuple[str, str]] = None,
 ) -> Dict[str, ProviderConfig]:
     """把模型名与凭据组装成 provider 表（唯一组装处）。"""
     base = str(deepseek_base_url or "").rstrip("/")
     key = str(deepseek_api_key or "")
+    search_base, search_key = (base, key) if search_credentials is None else search_credentials
     return {
         DEEPSEEK_PROVIDER: ProviderConfig(
             name=DEEPSEEK_PROVIDER,
@@ -123,8 +126,8 @@ def build_providers(
         SEARCH_PROVIDER: ProviderConfig(
             name=SEARCH_PROVIDER,
             kind=KIND_SEARCH,
-            base_url=base,
-            api_key=key,
+            base_url=search_base.rstrip("/"),
+            api_key=search_key,
         ),
         EMBEDDING_PROVIDER: ProviderConfig(
             name=EMBEDDING_PROVIDER,
@@ -150,7 +153,7 @@ def load_providers(api_key_path: Optional[Path] = None) -> Dict[str, ProviderCon
     行序（保留空行，缺行按空字符串补齐；不引入注释语法，每行都当作取值）：
         1 = deepseek base url，2 = deepseek api key，
         3 = embedding base url，4 = embedding api key，
-        5、6 = 旧 vision 凭据（保留行位，不再默认使用）。
+        5、6 = 独立搜索 base url 和 api key（仅在显式启用时使用）。
     """
     # 补足到 6 行，避免位置型配置因缺行或空行而越界/左移。
     lines = read_api_key_lines(api_key_path) + [""] * 6
@@ -165,6 +168,7 @@ def load_providers(api_key_path: Optional[Path] = None) -> Dict[str, ProviderCon
         chat_model=str(core_config.AI_CHAT_MODEL or ""),
         embed_model=str(core_config.AI_EMBED_MODEL or ""),
         vision_model=str(core_config.VISION_MODEL or ""),
+        search_credentials=(lines[4], lines[5]) if core_config.AI_SEARCH_USE_SEPARATE_PROVIDER else None,
     )
 
 
@@ -401,6 +405,7 @@ class ModelGateway:
         messages: List[dict],
         *,
         provider: str = DEEPSEEK_PROVIDER,
+        model: Optional[str] = None,
         temperature: float = 0.65,
         json_mode: bool = False,
         thinking: bool = False,
@@ -414,12 +419,16 @@ class ModelGateway:
             raise ModelGatewayError(f"provider {provider} is not text-capable")
         if not cfg.ready:
             raise ModelGatewayError(f"provider {provider} not ready")
+        model_name = model or cfg.model
         payload: dict = {
-            "model": str(cfg.model),
+            "model": model_name,
             "messages": list(messages),
             "temperature": float(temperature),
-            "thinking": {"type": "enabled" if thinking else "disabled"},
         }
+        if model_name == DASHSCOPE_KIMI_K3_1_PRO:
+            payload["enable_thinking"] = thinking
+        else:
+            payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
         if thinking:
             payload["reasoning_effort"] = str(reasoning_effort or REASONING_EFFORT_HIGH)
         if json_mode:
@@ -495,6 +504,7 @@ class ModelGateway:
         *,
         system_prompt: str,
         provider: str = VISION_PROVIDER,
+        model: Optional[str] = None,
         max_tokens: Optional[int] = None,
         timeout: Optional[float] = None,
         client: Any = None,
@@ -516,12 +526,15 @@ class ModelGateway:
                 ],
             }
         ]
+        model_name = model or cfg.model
         kwargs: dict = {
-            "model": str(cfg.model),
+            "model": model_name,
             "messages": messages,
             "temperature": 0.0,
         }
-        if cfg.model.startswith("deepseek-"):
+        if model_name == DASHSCOPE_KIMI_K3_1_PRO:
+            kwargs["extra_body"] = {"enable_thinking": False}
+        elif model_name.startswith("deepseek-"):
             kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         if max_tokens is not None:
             kwargs["max_tokens"] = int(max_tokens)

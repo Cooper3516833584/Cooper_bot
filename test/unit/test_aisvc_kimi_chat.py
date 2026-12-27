@@ -47,7 +47,7 @@ async def test_private_admin_opt_out_filters_restored_context_before_model(tmp_p
     svc.message_history = MessageHistoryService()
     svc._kimi_runner = _Runner()
     svc._kimi_runner.settings.admin_enabled = True
-    svc._computer_verified = True
+    svc._admin_ready = True
     _patch_settings_validation(monkeypatch)
     try:
         await svc.memory.set_enabled(identity, True)
@@ -85,7 +85,7 @@ async def test_admin_chat_keeps_persona_and_shares_the_existing_context_budget(m
     svc.memory = None
     svc._kimi_runner = _Runner()
     svc._kimi_runner.settings.admin_enabled = True
-    svc._computer_verified = True
+    svc._admin_ready = True
     svc._CHAT_CONTEXT_MAX_MESSAGES = 5
     _patch_settings_validation(monkeypatch)
     monkeypatch.setattr(svc, "_select_chat_system_prompt", lambda key: "群聊人设")
@@ -111,7 +111,7 @@ async def test_full_admin_history_does_not_crowd_out_newer_group_context(monkeyp
     svc.memory = None
     svc._kimi_runner = _Runner()
     svc._kimi_runner.settings.admin_enabled = True
-    svc._computer_verified = True
+    svc._admin_ready = True
     svc._CHAT_CONTEXT_MAX_MESSAGES = 4
     _patch_settings_validation(monkeypatch)
     for i in range(2):
@@ -144,7 +144,7 @@ async def test_structured_mention_uses_existing_single_reply_delivery(monkeypatc
     svc.memory = None
     svc._kimi_runner = _Runner()
     svc._kimi_runner.settings.admin_enabled = True
-    svc._computer_verified = True
+    svc._admin_ready = True
     _patch_settings_validation(monkeypatch)
     monkeypatch.setattr(commands, "_ai_chat_allows_kimi_computer", lambda *_: True)
     monkeypatch.setattr(commands, "_claim_recent_reply", lambda _: True)
@@ -175,7 +175,7 @@ async def test_fresh_service_restores_aichat_context_and_sends_one_reply(tmp_pat
     svc.message_history = MessageHistoryService(state_path=path)
     svc._kimi_runner = _Runner()
     svc._kimi_runner.settings.admin_enabled = True
-    svc._computer_verified = True
+    svc._admin_ready = True
     _patch_settings_validation(monkeypatch)
     monkeypatch.setattr(commands, "_ai_chat_allows_kimi_computer", lambda *_: True)
     monkeypatch.setattr(commands, "_claim_recent_reply", lambda _: True)
@@ -309,7 +309,7 @@ async def test_admin_response_uses_origin_ack_and_independent_commit(tmp_path, m
     from test.unit.test_onebot_message_context import event
     svc = AIService(_Log());svc.memory = None;svc._kimi_runner = _Runner()
     svc._kimi_runner.settings.admin_enabled = True
-    svc._computer_verified = True
+    svc._admin_ready = True
     _patch_settings_validation(monkeypatch)
     monkeypatch.setattr(commands, "_ai_chat_allows_kimi_computer", lambda *_: True)
     monkeypatch.setattr(commands, "_claim_recent_reply", lambda _: True)
@@ -357,7 +357,7 @@ async def test_kimi_failure_records_only_actual_fallback_ack(monkeypatch, allow_
     from test.unit.test_onebot_message_context import event
     svc = AIService(_Log());svc.memory = None;svc._kimi_runner = _Runner();svc._public_runtime_safe = True
     svc._kimi_runner.settings.admin_enabled = allow_computer
-    svc._computer_verified = allow_computer
+    svc._admin_ready = allow_computer
     svc._kimi_runner.run = AsyncMock(side_effect=RuntimeError("test backend failure"))
     _patch_settings_validation(monkeypatch)
     monkeypatch.setattr(commands, "_ai_chat_allows_kimi_computer", lambda *_: allow_computer)
@@ -406,7 +406,7 @@ async def test_kimi_admin_chat_proceeds_when_computer_ready(monkeypatch) -> None
     runner = _Runner()
     runner.settings.admin_enabled = True
     svc._kimi_runner = runner
-    svc._computer_verified = True
+    svc._admin_ready = True
     _patch_settings_validation(monkeypatch)
 
     out = await svc.kimi_chat_with_context(
@@ -452,7 +452,7 @@ async def test_kimi_admin_history_does_not_read_public_group_history(monkeypatch
     svc._kimi_runner = runner
     svc._public_runtime_safe = True
     # admin 路径现在要求 computer_ready，补齐 readiness 才能走到历史隔离逻辑。
-    svc._computer_verified = True
+    svc._admin_ready = True
     _patch_settings_validation(monkeypatch)
     svc._save_chat_turn("group:20001", "public-message", "public-reply")
 
@@ -474,7 +474,7 @@ async def test_admin_memory_uses_and_saves_volatile_history_with_explicit_facts(
     runner = _Runner()
     runner.settings.admin_enabled = True
     svc._kimi_runner = runner
-    svc._computer_verified = True
+    svc._admin_ready = True
     svc.memory = MemoryService(enabled=True, db_path=db_path)
     _patch_settings_validation(monkeypatch)
     identity = MemoryIdentity(10101, 900001, "private", None, "admin", True)
@@ -684,59 +684,103 @@ async def test_calendar_web_query_requires_observed_websearch(monkeypatch) -> No
 
 
 @pytest.mark.asyncio
-async def test_capability_probe_requires_protocol_tools_and_matching_cache(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("public_valid", "feishu_enabled", "feishu_tools_valid", "admin_enabled", "public_ready", "admin_ready"),
+    [
+        (True, False, False, True, True, True),
+        (True, False, False, False, True, False),
+        (False, False, False, True, False, False),
+        (True, True, False, True, False, False),
+        (True, True, True, True, True, True),
+    ],
+)
+async def test_bootstrap_does_not_require_kimi_capability_cache(
+    monkeypatch, tmp_path, public_valid, feishu_enabled, feishu_tools_valid, admin_enabled, public_ready, admin_ready
+) -> None:
     svc = AIService(_Log())
-
-    class _ProbeRunner:
-        def __init__(self) -> None:
-            self.settings = SimpleNamespace(
-                timeout_seconds=30.0,
-                admin_timeout_seconds=30.0,
-                admin_enabled=True,
-                public=SimpleNamespace(workdir=tmp_path),
-            )
-
-        def reset_public_security_state(self):
-            return
-
-        async def run(self, request):
-            if request.purpose == "public_websearch_probe":
-                return SimpleNamespace(text="Paris", tool_call_observed=True, tool_names=("WebSearch",), protocol_observed=True)
-            if request.purpose == "computer_probe":
-                return SimpleNamespace(text="KIMI_COMPUTER_PROBE", tool_call_observed=True, tool_names=("Bash",), protocol_observed=True)
-            return SimpleNamespace(text="tool unavailable", tool_call_observed=False, tool_names=(), protocol_observed=True)
-
-    svc._kimi_runner = _ProbeRunner()
-    svc._kimi_capability_cache_path = tmp_path / "kimi_capabilities.json"
+    runner = _Runner()
+    runner.settings.enabled = True
+    runner.settings.admin_enabled = admin_enabled
+    runner.settings.feishu_enabled = feishu_enabled
+    runner.settings.public = SimpleNamespace(name="public", home=tmp_path / "public")
+    runner.settings.admin = SimpleNamespace(name="admin", home=tmp_path / "admin")
+    runner.settings.model = ""
+    runner.public_security_healthy = True
+    svc._kimi_runner = runner
+    svc.api_key_path = tmp_path / "api_key.txt"
+    svc.api_key_path.write_text("https://example.invalid\nplaceholder\n", encoding="utf-8")
+    monkeypatch.setattr(svc, "_bootstrap_quick_sync_sync", Mock())
     monkeypatch.setattr(
         "cooper_bot.modules.ai.aisvc.validate_kimi_settings",
-        lambda _settings: SimpleNamespace(public_profile_valid=True, admin_profile_valid=True, errors=()),
+        lambda _settings: SimpleNamespace(
+            public_profile_valid=public_valid,
+            admin_profile_valid=True,
+            errors=() if public_valid else ("kimi_public_tools_policy_unsafe",),
+        ),
+    )
+    feishu_probe = AsyncMock(return_value=feishu_tools_valid)
+    monkeypatch.setattr("cooper_bot.modules.ai.aisvc.probe_feishu_mcp_tools", feishu_probe)
+
+    await svc.bootstrap_sync()
+
+    assert svc.chat_ready is public_ready
+    assert svc.computer_ready is admin_ready
+    assert runner.requests == []
+    assert feishu_probe.await_count == int(public_valid and feishu_enabled)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_admin_key", [False, True])
+async def test_bootstrap_syncs_only_dashscope_keys_from_line_two(monkeypatch, tmp_path, missing_admin_key) -> None:
+    from cooper_bot.modules.ai.kimi_cli import KimiCliRunner
+
+    svc = AIService(Mock())
+    svc.api_key_path = tmp_path / "api_key.txt"
+    endpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    rows = (endpoint, "rotated-chat-key", "https://embeddings.test", "embedding-key", "https://api.deepseek.com/v1", "native-search-key")
+    original_api_key_file = ("\n".join(rows) + "\n").encode()
+    svc.api_key_path.write_bytes(original_api_key_file)
+    settings = SimpleNamespace(enabled=True, admin_enabled=True, feishu_enabled=False, model="", max_concurrency=1)
+    svc._kimi_runner = KimiCliRunner(settings)
+    expected_files = {}
+    for name, eol in (("public", "\r\n"), ("admin", "\n")):
+        home = tmp_path / name
+        home.mkdir()
+        setattr(settings, name, SimpleNamespace(name=name, home=home))
+        path = home / "config.toml"
+        old_key_line = "" if name == "admin" and missing_admin_key else 'api_key = "old-chat-key" # keep this comment\n'
+        text = (
+            'default_model = "dashscope/chat"\n\n'
+            '[providers.dashscope]\n'
+            + old_key_line
+            + f'base_url = "{endpoint}/"\n\n'
+            '[models."dashscope/chat"]\n'
+            'provider = "dashscope"\n\n'
+            '[services.moonshot_search]\n'
+            'base_url = "http://127.0.0.1:18783/search"\n'
+            'api_key = "bridge-token"\n'
+        )
+        expected = (
+            text.replace("old-chat-key", "rotated-chat-key")
+            if old_key_line else text.replace("[providers.dashscope]\n", '[providers.dashscope]\napi_key = "rotated-chat-key"\n')
+        )
+        path.write_bytes(text.replace("\n", eol).encode())
+        expected_files[path] = expected.replace("\n", eol).encode()
+    monkeypatch.setattr(svc, "_bootstrap_quick_sync_sync", svc._load_api_config)
+    monkeypatch.setattr("cooper_bot.core.config.AI_SEARCH_USE_SEPARATE_PROVIDER", True)
+    monkeypatch.setattr(
+        "cooper_bot.modules.ai.aisvc.validate_kimi_settings",
+        lambda _: SimpleNamespace(public_profile_valid=True, admin_profile_valid=True, errors=()),
     )
 
-    async def _fingerprint():
-        return ({"version": "future-version-string", "public_config_sha256": "a"}, True)
+    await svc.bootstrap_sync()
+    assert svc.chat_ready and svc.computer_ready
+    assert svc.gateway.provider("deepseek").api_key == "rotated-chat-key"
+    assert svc.gateway.provider("search").api_key == "native-search-key"
+    assert svc.api_key_path.read_bytes() == original_api_key_file
+    for path, expected in expected_files.items():
+        assert path.read_bytes() == expected
 
-    monkeypatch.setattr(svc, "_kimi_capability_fingerprint", _fingerprint)
-    report = await svc.probe_kimi_capabilities()
-
-    assert report.public_forbidden_tools_blocked is True
-    assert report.public_websearch_ready is True
-    assert report.admin_bash_ready is True
-    assert svc.chat_ready is True
-    assert svc.calendar_web_ready is True
-
-    restored = AIService(_Log())
-    restored._kimi_runner = _ProbeRunner()
-    restored._kimi_capability_cache_path = svc._kimi_capability_cache_path
-    monkeypatch.setattr(restored, "_kimi_capability_fingerprint", _fingerprint)
-    cached = await restored.load_kimi_capability_cache()
-    assert cached.version == "future-version-string"
-    assert restored.chat_ready is True
-
-    async def _changed_fingerprint():
-        return ({"version": "new-version", "public_config_sha256": "a"}, True)
-
-    monkeypatch.setattr(restored, "_kimi_capability_fingerprint", _changed_fingerprint)
-    invalidated = await restored.load_kimi_capability_cache()
-    assert invalidated.public_forbidden_tools_blocked is False
-    assert restored.chat_ready is False
+    timestamps = {path: path.stat().st_mtime_ns for path in expected_files}
+    await svc.bootstrap_sync()
+    assert {path: path.stat().st_mtime_ns for path in expected_files} == timestamps

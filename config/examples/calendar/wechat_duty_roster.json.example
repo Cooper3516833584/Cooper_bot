@@ -1,0 +1,8 @@
+{
+  "anchor_monday": "2026-12-21",
+  "anchor_editor": "微信编辑甲",
+  "rotation": [
+    {"name": "微信编辑甲", "qq": 0},
+    {"name": "微信编辑乙", "qq": 0}
+  ]
+}

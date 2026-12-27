@@ -1,8 +1,15 @@
+import json
 import sqlite3
 from contextlib import closing
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
+from cooper_bot.modules.calendar.submission_followup import (
+    Followup, SubmissionFollowupService, _draft_evidence, _matches_draft,
+)
 from cooper_bot.modules.calendar.submission_labels import SUBMISSION_LABEL_GROUP_ID, SubmissionLabelService
 
 
@@ -62,6 +69,7 @@ async def test_labels_persist_after_restart_and_any_member_can_change_current_ch
     assert rows(path, "SELECT user_id, choice FROM submission_labels ORDER BY id") == [(22, 1), (22, 3), (23, 6), (23, 7)]
     assert rows(path, "SELECT user_id, choice FROM current_submission_labels ORDER BY mirror_id") == [(23, 6), (23, 7)]
 
+
     api.send_group_msg.reset_mock(side_effect=True)
     api.send_group_msg.return_value = ack()
     for mid, body in enumerate(("[CQ:reply,id=999]2", "[CQ:reply,seq=40]3", "7 有补充", "8", "[CQ:at,qq=11] 1"), 210):
@@ -74,3 +82,68 @@ async def test_labels_persist_after_restart_and_any_member_can_change_current_ch
     assert api.send_group_msg.await_args.args[1][0]["data"]["id"] == "101"
     # The delayed vote precedes the latest label for the first alert in QQ order.
     assert rows(path, "SELECT user_id, choice FROM current_submission_labels ORDER BY mirror_id") == [(23, 6), (23, 7)]
+
+
+async def test_recorded_short_draft_stops_qq_escalation_for_matching_event_clue(tmp_path):
+    labels = SubmissionLabelService(Mock(), db_path=tmp_path / "labels.sqlite3")
+    history = SimpleNamespace(fetch=AsyncMock())
+    service = SubmissionFollowupService(
+        Mock(), labels=labels, duty=SimpleNamespace(group_id=50),
+        review=SimpleNamespace(notify_users=(31, 32, 33)), history=history,
+        config={"wechat_confirmation": "已修改", "wechat_reminder_qq": [41, 42], "xiaohongshu_reminder_qq": 43},
+        roster={"anchor_monday": "2026-12-21", "anchor_editor": "甲",
+                "rotation": [{"name": "甲", "qq": 51}, {"name": "乙", "qq": 52}, {"name": "丙", "qq": 53}]},
+    )
+    labels.followup = service
+    source = {"title": "华中科技大学‘森林之声’新年音乐会现场", "trigger": "101", "source": "101",
+              "stamp": 1000, "links": [], "summary": "现场照片显示演出气氛热烈。"}
+    job = Followup(1, 0, BOT, source, {"marked_at": 1100, "editors": [22], "choice": 7})
+    await service.record_review(BOT, "301", (22, 1300, None), ["#快讯# 2027年华中科技大学‘森林之声’新年音乐会正在举行。"])
+
+    api = SimpleNamespace(send_group_msg=AsyncMock())
+    assert await service._check_qq(api, job, date(2026, 12, 27), 3501)
+    assert job.state["qq"] == ["301", 1300]
+    history.fetch.assert_not_awaited()
+    api.send_group_msg.assert_not_awaited()
+
+    assert not _matches_draft(source, _draft_evidence(None, ["#快讯# 华中科技大学‘城市之声’新年音乐会正在举行。"]))
+    later_reference = "活动由校学生会组织，现场设置多个展区，包括社团年度展、校园作品展和志愿成果展示。相关回顾见华中科技大学‘森林之声’新年音乐会。"
+    assert not _matches_draft(source, _draft_evidence(None, [later_reference]))
+
+
+@pytest.mark.parametrize("decision", ["match", "invalid_quote", "different_event"])
+async def test_qq_escalation_checks_rewritten_draft_from_another_editor(decision):
+    service = SubmissionFollowupService.__new__(SubmissionFollowupService)
+    service.log = Mock()
+    known_title = "华中科技大学森林之声新年音乐会将于12月27日在光谷体育馆举行"
+    draft = "森林之声2027新年音乐会场地正于光谷体育馆布置中"
+    result = {"match": 1, "clue_quote": known_title,
+              "draft_quote": draft if decision == "match" else "稿件中的引文并未出现在原文"}
+    if decision == "different_event":
+        result = {"match": None}
+    model = AsyncMock(return_value=result)
+    service.review = SimpleNamespace(_model=model, has_pending_draft=Mock(return_value=False))
+    evidence = _draft_evidence(None, [draft])
+    service._db = AsyncMock(return_value=[("301", 1300, 24, json.dumps(evidence))])
+    service._history = AsyncMock(return_value=([], True))
+    service._save = AsyncMock(return_value=True)
+    service._send = AsyncMock(return_value=True)
+    service.chiefs = (31, 32, 33)
+    source = {"title": known_title, "trigger": "101", "source": "101", "stamp": 1000, "links": [], "summary": ""}
+    job = Followup(1, 0, BOT, source, {"marked_at": 1100, "editors": [22], "tomorrow": [], "choice": 7})
+    assert not _matches_draft(source, evidence)
+
+    api = SimpleNamespace(send_group_msg=AsyncMock())
+    assert await service._check_qq(api, job, date(2026, 12, 27), 3501) is (decision == "match")
+    model.assert_awaited_once()
+    assert model.await_args.args[1]["drafts"] == [{"id": 1, "texts": [draft]}]
+    if decision == "match":
+        assert job.state["qq"] == ["301", 1300]
+    elif decision == "invalid_quote":
+        assert "qq" not in job.state
+        service._save.assert_awaited_once_with(job, 3531)
+    if decision == "different_event":
+        service._send.assert_awaited_once_with(api, job, "qq.3", service.chiefs, "【QQ】编辑未响应", "101")
+    else:
+        service._send.assert_not_awaited()
+    api.send_group_msg.assert_not_awaited()

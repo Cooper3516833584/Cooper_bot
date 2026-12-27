@@ -184,7 +184,6 @@ async def test_client_routes_each_editorial_service_to_its_own_group(monkeypatch
     monkeypatch.setattr(client, "_POST_SYNC_TASK", None)
     scheduler = SimpleNamespace(scheduler_loop=replica.topics.scheduler_loop)
     aisvc = SimpleNamespace(
-        load_kimi_capability_cache=AsyncMock(return_value=SimpleNamespace(public_forbidden_tools_blocked=True)),
         bootstrap_sync=AsyncMock(), bootstrap_post_startup_sync=AsyncMock(),
     )
     with pytest.raises(asyncio.CancelledError):

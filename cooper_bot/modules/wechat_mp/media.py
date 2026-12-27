@@ -6,6 +6,7 @@ from io import BytesIO
 from pathlib import PurePosixPath
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
 
 import aiohttp
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -16,8 +17,10 @@ from .content import ImageRef
 
 
 MAX_SOURCE_BYTES = 32 * 1024 * 1024
-MAX_SOURCE_PIXELS = 40_000_000
+MAX_SOURCE_PIXELS = 50_000_000
 WECHAT_UPLOAD_BYTES = 1_000_000
+MAX_UPLOAD_EDGE = 2400
+_PNG_UPLOAD_EDGE = 2200
 _NAPCAT_QQ_MOUNT = "/app/.config/QQ"
 
 
@@ -58,7 +61,15 @@ def _save(image: Image.Image, fmt: str, **kwargs) -> bytes:
     return out.getvalue()
 
 
-def prepare_image(raw: bytes, name: str = "image") -> PreparedImage:
+def _scale_long_edge(image: Image.Image, edge: int) -> Image.Image:
+    longest = max(image.size)
+    if longest <= edge:
+        return image
+    size = tuple(max(1, round(length * edge / longest)) for length in image.size)
+    return image.resize(size, Image.Resampling.LANCZOS)
+
+
+def prepare_image(raw: bytes, name: str = "image", *, attachment: bool = False) -> PreparedImage:
     """Return an uploadable JPEG/PNG below 1 MB; never modify the source file."""
     if not isinstance(raw, (bytes, bytearray)) or not raw:
         raise MediaError("图片为空")
@@ -67,51 +78,48 @@ def prepare_image(raw: bytes, name: str = "image") -> PreparedImage:
     try:
         with Image.open(BytesIO(raw)) as probe:
             fmt = str(probe.format or "").upper()
+            if attachment and fmt not in {"JPEG", "PNG"}:
+                raise MediaError("图片附件实际格式不是 JPG 或 PNG")
             if probe.width <= 0 or probe.height <= 0 or probe.width * probe.height > MAX_SOURCE_PIXELS:
                 raise MediaError("图片尺寸异常或过大")
             if int(getattr(probe, "n_frames", 1) or 1) > 1:
                 raise MediaError("暂不支持动图")
-            probe.load()
-            image = ImageOps.exif_transpose(probe)
-            if probe is not image:
-                image.load()
-            width, height = image.size
-            direct = fmt in ("JPEG", "PNG") and len(raw) < WECHAT_UPLOAD_BYTES
-            if direct and image.mode in (("RGB", "L") if fmt == "JPEG" else ("RGB", "RGBA", "L", "LA", "P")):
+            direct = (fmt in ("JPEG", "PNG") and len(raw) < WECHAT_UPLOAD_BYTES
+                      and max(probe.size) <= MAX_UPLOAD_EDGE)
+            if direct and probe.mode in (("RGB", "L") if fmt == "JPEG" else ("RGB", "RGBA", "L", "LA", "P")):
+                probe.load()
                 return PreparedImage(bytes(raw), (_stem(name) + (".jpg" if fmt == "JPEG" else ".png")),
                                      "image/jpeg" if fmt == "JPEG" else "image/png")
 
+            probe.thumbnail((MAX_UPLOAD_EDGE, MAX_UPLOAD_EDGE), Image.Resampling.LANCZOS)
+            image = ImageOps.exif_transpose(probe)
+            longest = max(image.size)
             has_alpha = image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info)
-            source = image
             # First try to retain lossless text/line art in PNG without exceeding the limit.
             if fmt in ("PNG", "GIF", "WEBP", "BMP", "TIFF") or has_alpha:
-                candidate = source.convert("RGBA" if has_alpha else "RGB")
-                w = min(width, 2200)
-                while w >= min(width, 480):
-                    resized = candidate if w == width else candidate.resize(
-                        (w, max(1, round(height * w / width))), Image.Resampling.LANCZOS
-                    )
+                candidate = image.convert("RGBA" if has_alpha else "RGB")
+                edge = min(longest, _PNG_UPLOAD_EDGE)
+                while edge >= min(longest, 480):
+                    resized = _scale_long_edge(candidate, edge)
                     data = _save(resized, "PNG", optimize=True, compress_level=9)
                     if len(data) < WECHAT_UPLOAD_BYTES:
                         return PreparedImage(data, _stem(name) + ".png", "image/png")
-                    if w <= 480:
+                    if edge <= 480:
                         break
-                    w = max(480, int(w * 0.85))
+                    edge = max(480, int(edge * 0.85))
 
-            rgb = _as_simply_rgb(source)
-            w = min(width, 2400)
+            rgb = _as_simply_rgb(image)
+            edge = longest
             quality = 90
-            while w >= min(width, 320):
-                resized = rgb if w == width else rgb.resize(
-                    (w, max(1, round(height * w / width))), Image.Resampling.LANCZOS
-                )
+            while edge >= min(longest, 320):
+                resized = _scale_long_edge(rgb, edge)
                 for q in (quality, 82, 74):
                     data = _save(resized, "JPEG", quality=q, optimize=True, progressive=False)
                     if len(data) < WECHAT_UPLOAD_BYTES:
                         return PreparedImage(data, _stem(name) + ".jpg", "image/jpeg")
-                if w <= 320:
+                if edge <= 320:
                     break
-                w = max(320, int(w * 0.85))
+                edge = max(320, int(edge * 0.85))
                 quality = 88
     except MediaError:
         raise
@@ -200,7 +208,37 @@ class QQImageReader:
                 raise
             return await self._fetch(refreshed)
 
+    async def _read_attachment(self, api, image: ImageRef) -> bytes:
+        declared_size = image.file_size.lstrip("0") or "0"
+        if declared_size.isascii() and declared_size.isdecimal() and (
+            len(declared_size) > len(str(MAX_SOURCE_BYTES)) or int(declared_size) > MAX_SOURCE_BYTES
+        ):
+            raise MediaError("图片附件原文件过大")
+        scene, _, peer = image.attachment_scope.partition(":")
+        if scene not in {"group", "private"} or not peer.isdecimal() or not image.file_id:
+            raise MediaError("图片附件的来源会话无法核验")
+        params = {"file_id": image.file_id}
+        if scene == "group":
+            params["group_id"] = int(peer)
+        response = await api.call(f"get_{scene}_file_url", params, timeout=self.timeout)
+        data = response.get("data") if (isinstance(response, dict) and response.get("status") == "ok"
+                                        and response.get("retcode") == 0) else None
+        url = str(data.get("url") or "") if isinstance(data, dict) else ""
+        try:
+            parsed = urlsplit(url)
+            host = parsed.hostname or ""
+            valid = (parsed.scheme in {"https", "http"} and not parsed.username and not parsed.password
+                     and parsed.port in {None, 80, 443}
+                     and any(host == domain or host.endswith("." + domain) for domain in ("qq.com", "qpic.cn")))
+        except ValueError:
+            valid = False
+        if not valid:
+            raise MediaError("无法从 QQ 获取图片附件，请重新发送图片")
+        return await self._fetch(url)
+
     async def read(self, api, image: ImageRef) -> bytes:
+        if image.attachment_scope:
+            return await self._read_attachment(api, image)
         if image.url and re.match(r"^https?://", image.url, flags=re.I):
             try:
                 return await self._read_remote(api, image.url)

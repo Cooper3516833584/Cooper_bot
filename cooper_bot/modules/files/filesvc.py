@@ -1,5 +1,6 @@
 # filesvc.py
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Set, Tuple
 import os
@@ -157,6 +158,11 @@ _FIND_ALIAS_GROUPS = [
     {"马克思主义基本原理", "马原"},
     {"中国近现代史纲要", "近现代史", "近代史"},
 ]
+
+
+@lru_cache(maxsize=8192)
+def _find_chars(value: str) -> frozenset[str]:
+    return frozenset(value)
 
 
 def _find_norm(text: str) -> str:
@@ -603,32 +609,22 @@ class FileService:
         if (not needle) or (not haystack) or (len(needle) > len(haystack)):
             return 0.0
 
-        n = len(needle)
-        j = 0
-        first = -1
-        last = -1
-        for i, ch in enumerate(haystack):
-            if ch == needle[j]:
-                if first < 0:
-                    first = i
-                last = i
-                j += 1
-                if j >= n:
-                    break
-        if j < n or first < 0 or last < first:
+        first = haystack.find(needle[0])
+        if first == -1:
             return 0.0
-
-        span = last - first + 1
-        if span <= 0:
-            return 0.0
-        return float(n) / float(span)
+        last = first
+        for char in needle[1:]:
+            last = haystack.find(char, last + 1)
+            if last == -1:
+                return 0.0
+        return len(needle) / (last - first + 1)
 
     @staticmethod
     def _char_dice(a: str, b: str) -> float:
         if (not a) or (not b):
             return 0.0
-        sa = set(a)
-        sb = set(b)
+        sa = _find_chars(a)
+        sb = _find_chars(b)
         inter = len(sa & sb)
         if inter <= 0:
             return 0.0
@@ -682,10 +678,14 @@ class FileService:
         except ValueError:
             rel = name
 
+        return self._score_normalized_forms(
+            _find_norm(name), _find_norm(stem), _find_norm(rel), query_compact, query_groups,
+        )
+
+    def _score_normalized_forms(
+        self, name_norm: str, stem_norm: str, rel_norm: str, query_compact: str, query_groups: List[List[str]],
+    ) -> float:
         forms = []
-        name_norm = _find_norm(name)
-        stem_norm = _find_norm(stem)
-        rel_norm = _find_norm(rel)
         if name_norm:
             forms.append((name_norm, 1.00))
         if stem_norm and stem_norm != name_norm:
@@ -832,6 +832,8 @@ class FileService:
         if not self.ensure_find_index_loaded():
             raise FileNotFoundError("find index not ready")
 
+        normalized_roots = {}
+
         base_norm_pairs: List[Tuple[Path, str]] = []
         for base in search_bases:
             try:
@@ -851,28 +853,31 @@ class FileService:
             p_raw = str((item or {}).get("path") or "").strip()
             if not p_raw:
                 continue
-            p = Path(p_raw)
-            p_norm = str((item or {}).get("path_norm") or "").strip() or self._norm_abs_path_str(p_raw)
-
-            matched_base: Optional[Path] = None
-            for base, base_norm in base_norm_pairs:
-                if self._path_under_norm(base_norm, p_norm):
-                    matched_base = base
-                    break
-            if matched_base is None:
+            p_norm = item["path_norm"]
+            match = next(((base, norm) for base, norm in base_norm_pairs if self._path_under_norm(norm, p_norm)), None)
+            if match is None:
                 continue
-
-            is_dir = bool((item or {}).get("is_dir"))
-            is_file = not is_dir
-            score = self._score_candidate(p, matched_base, is_file, query_compact, query_groups)
+            matched_base, base_norm = match
+            root_path = item["root_path"]
+            if root_path not in normalized_roots:
+                normalized_roots[root_path] = self._norm_abs_path_str(root_path)
+            if normalized_roots[root_path] == base_norm:
+                rel_norm = item["rel_norm"]
+            else:
+                rel_norm = _find_norm(p_norm[len(base_norm):])
+            score = self._score_normalized_forms(
+                item["name_norm"], item["stem_norm"], rel_norm, query_compact, query_groups,
+            )
             if score < min_score:
                 continue
-            if not p.exists():
-                continue
             try:
-                key = os.path.normcase(str(p.resolve()))
+                p = Path(p_raw).resolve(strict=True)
             except (OSError, RuntimeError):
-                key = os.path.normcase(str(p))
+                continue
+            if not p.is_relative_to(matched_base):
+                continue
+            is_dir = item["is_dir"]
+            key = os.path.normcase(str(p))
             if key in seen:
                 continue
             seen.add(key)
@@ -888,6 +893,18 @@ class FileService:
         dir_hits = [x[3] for x in dir_hits_scored[:FIND_DIR_LIMIT]]
         return file_hits + dir_hits
 
+    def find_bases(self, ctx, in_dir: Optional[str] = None) -> List[Path]:
+        roots = self._ctx_roots(ctx)
+        if not in_dir:
+            return [root.path.resolve() for root in roots]
+        parts = in_dir.strip().replace("\\", "/").strip("/").split("/", 1)
+        root = next((item for item in roots if item.name.casefold() == parts[0].casefold()), None)
+        if root is None:
+            return []
+        sub = parts[1] if len(parts) == 2 else ""
+        target = self._safe_join(root.path, sub)
+        return [target] if target is not None and target.is_dir() else []
+
     def find(self, ctx, keyword: str, in_dir: Optional[str] = None) -> List[Path]:
         keyword = (keyword or "").strip()
         if not keyword:
@@ -898,21 +915,7 @@ class FileService:
             return []
         min_score = self._min_find_score(query_compact, query_groups)
 
-        roots = self._ctx_roots(ctx)
-
-        # Optional: limit search under a specific directory, e.g. /find analog public/textbook_and_material
-        base_filters: List[Path] = []
-        if in_dir:
-            in_dir = in_dir.strip().strip("/")
-            parts = in_dir.split("/", 1)
-            r = self._pick_root(ctx, parts[0])
-            if r:
-                sub = parts[1] if len(parts) == 2 else ""
-                target = self._safe_join(r.path, sub) if sub else r.path
-                if target and target.exists() and target.is_dir():
-                    base_filters = [target]
-
-        search_bases = base_filters if base_filters else [r.path for r in roots]
+        search_bases = self.find_bases(ctx, in_dir)
         if not search_bases:
             return []
 

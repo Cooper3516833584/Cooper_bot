@@ -41,6 +41,8 @@ def _apply_path_patches(monkeypatch: pytest.MonkeyPatch, cfg: dict[str, Any]) ->
         "AI_MEMORY_DB_PATH": cfg["project_root"] / "runtime/databases/ai/chat_memory.sqlite3",
         "DATA_DIR": cfg["data_dir"],
         "FIND_INDEX_PATH": cfg["find_index_path"],
+        "QQ_RECOVERY_GROUP_IDS": "",
+        "QQ_RECOVERY_PRIVATE_IDS": "",
         "AI_SEMANTIC_STORE_PATH": cfg["ai_semantic_store_path"],
         "AI_MATERIAL_SCAN_MARKS_PATH": cfg["ai_material_scan_marks_path"],
         "AI_MATERIAL_STATE_CACHE_PATH": cfg["ai_material_state_cache_path"],
@@ -81,6 +83,7 @@ def _apply_path_patches(monkeypatch: pytest.MonkeyPatch, cfg: dict[str, Any]) ->
         _patch_module_attr(monkeypatch, "cooper_bot.commands.commands", name, config_map[name])
 
     module_patch_map: dict[str, dict[str, Any]] = {
+        "client": {"QQ_RECOVERY_GROUP_IDS": "", "QQ_RECOVERY_PRIVATE_IDS": ""},
         "cooper_bot.modules.files.filesvc": {
             "DOC_ROOTS": cfg["doc_roots"],
             "GROUP_DOCS_DIR": cfg["groups_dir"],

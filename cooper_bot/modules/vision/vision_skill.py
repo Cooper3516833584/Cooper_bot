@@ -1021,11 +1021,13 @@ class VisionSkill:
             raise _PermanentVisionError("vision prompt unavailable")
         return await self._ask_image(data_url, self._vision_system_prompt, _VISION_MAX_OUTPUT_TOKENS)
 
-    async def inspect_image_json(self, api, slot, prompt: str, *, max_tokens: int) -> Optional[dict]:
+    async def inspect_image_json(
+        self, api, slot, prompt: str, *, max_tokens: int, model: Optional[str] = None,
+    ) -> Optional[dict]:
         async with _inspection_phase(self._image_preparation_slots, "取图"):
             data_url, _ = await self._prepare_image(api, slot, load_image=self._read_and_normalize)
         async with _inspection_phase(self._get_semaphore(), "模型请求"):
-            raw = await self._request_image(data_url, prompt, max_tokens)
+            raw = await self._request_image(data_url, prompt, max_tokens, model=model)
         return _parse_vision_json(raw)
 
     async def ask_image_json(self, data_url: str, prompt: str, *, max_tokens: int) -> Optional[dict]:
@@ -1035,9 +1037,10 @@ class VisionSkill:
         async with self._get_semaphore():
             return await self._request_image(data_url, prompt, max_tokens)
 
-    async def _request_image(self, data_url: str, prompt: str, max_tokens: int) -> str:
+    async def _request_image(self, data_url: str, prompt: str, max_tokens: int, *, model: Optional[str] = None) -> str:
         return await self.gateway.vision_describe(
-            data_url, system_prompt=prompt, max_tokens=max_tokens, timeout=self.timeout_seconds, client=self._client,
+            data_url, system_prompt=prompt, model=model, max_tokens=max_tokens, timeout=self.timeout_seconds,
+            client=self._client,
         )
 
     def _format_vision_text(self, raw: str) -> str:

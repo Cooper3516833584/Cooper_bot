@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+from contextlib import closing
+from contextvars import copy_context
 import hashlib
 import html
 import os
@@ -21,15 +23,13 @@ import numpy as np
 
 from cooper_bot.modules.vision.vision_skill import VisionSlot
 from cooper_bot.modules.ai.kimi_cli import (
-    KimiCapabilityReport,
     KimiCliError,
     KimiCliRunner,
     KimiRunRequest,
     KimiSecurityViolation,
-    build_kimi_env,
-    detect_kimi_runtime_info,
     load_kimi_settings,
     probe_feishu_mcp_tools,
+    sync_kimi_dashscope_key,
     validate_kimi_settings,
 )
 from cooper_bot.modules.ai.model_gateway import (
@@ -41,6 +41,13 @@ from cooper_bot.modules.ai.model_gateway import (
     search_results_to_text,
 )
 from cooper_bot.modules.memory.service import MemoryService
+from cooper_bot.modules.files.material_catalog import MaterialCatalog, classify_content
+from cooper_bot.modules.files.material_schedule import (
+    legacy_stop_event,
+    material_seconds_remaining,
+    wait_for_legacy_material_window,
+)
+from cooper_bot.modules.files.material_text import extract_sections
 from cooper_bot.modules.ai.prompt_store import PromptConfigError, get_prompt, notice_defaults, optional_prompt, render_prompt, render_text
 from cooper_bot.modules.ai.message_context import body_key, normalize_onebot_event, normalize_send_ack, positive_id
 from cooper_bot.modules.ai.quote_context import message_allowed
@@ -159,6 +166,9 @@ class AIService:
         self.material_scan_marks_path = Path(AI_MATERIAL_SCAN_MARKS_PATH)
         self.material_state_cache_path = Path(AI_MATERIAL_STATE_CACHE_PATH)
         self.incremental_store_path = Path(AI_SEMANTIC_STORE_PATH)
+        self.material_catalog = MaterialCatalog(self.material_dir, self.incremental_store_path.with_name("material_catalog.sqlite3"))
+        self._material_ocr = None
+        self._material_catalog_lock = threading.Lock()
 
         self.bot_nick = str(AI_BOT_NICK or "Cooper_bot")
         self.chat_model = str(AI_CHAT_MODEL or DEFAULT_CHAT_MODEL)
@@ -175,6 +185,7 @@ class AIService:
 
         self.deepseek_base_url = ""
         self.deepseek_api_key = ""
+        self._search_credentials: Optional[tuple[str, str]] = None
         self.embedding_base_url = ""
         self.embedding_api_key = ""
 
@@ -196,10 +207,7 @@ class AIService:
         self._kimi_runner = KimiCliRunner(load_kimi_settings())
         self._public_runtime_safe = False
         self._calendar_web_verified = False
-        self._computer_verified = False
-        self._kimi_runtime_version = "unknown"
-        self._kimi_capability_errors: tuple[str, ...] = ()
-        self._kimi_capability_cache_path = Path(core_config.RUNTIME_DIR) / "state" / "ai" / "kimi_capabilities.json"
+        self._admin_ready = False
         self._semantic_meta: List[dict] = []
         self._semantic_norm_vectors: np.ndarray = np.empty((0, 0), dtype=np.float64)
         self._semantic_entry_by_rel: Dict[str, Tuple[dict, np.ndarray]] = {}
@@ -241,7 +249,7 @@ class AIService:
     def computer_ready(self) -> bool:
         settings = self._kimi_runner.settings
         return bool(
-            self._computer_verified
+            self._admin_ready
             and settings.admin_enabled
             and validate_kimi_settings(settings).admin_profile_valid
         )
@@ -249,14 +257,6 @@ class AIService:
     @property
     def calendar_web_ready(self) -> bool:
         return bool(self.chat_ready and self._calendar_web_verified)
-
-    @property
-    def kimi_runtime_version(self) -> str:
-        return self._kimi_runtime_version
-
-    @property
-    def kimi_capability_errors(self) -> tuple[str, ...]:
-        return self._kimi_capability_errors
 
     @property
     def semantic_ready(self) -> bool:
@@ -285,235 +285,109 @@ class AIService:
         return bool(self.deepseek_base_url and self.deepseek_api_key)
 
     async def bootstrap_sync(self) -> None:
+        try:
+            await self._initialize_kimi_readiness()
+        except Exception as exc:
+            self.log.warning(f"Kimi configuration check failed ({type(exc).__name__})")
         await asyncio.to_thread(self._bootstrap_quick_sync_sync)
+
+    async def _initialize_kimi_readiness(self) -> None:
+        settings = self._kimi_runner.settings
+        readiness = validate_kimi_settings(settings)
+        public_ready = readiness.public_profile_valid
+        errors = readiness.errors
+        if public_ready and settings.feishu_enabled and not await probe_feishu_mcp_tools(settings.public, os.environ):
+            public_ready = False
+            errors = (*errors, "kimi_public_feishu_tools_probe_failed")
+
+        admin_ready = public_ready and settings.admin_enabled and readiness.admin_profile_valid
+        profiles = [profile for profile, ready in ((settings.public, public_ready), (settings.admin, admin_ready)) if ready]
+        sync_failures = set()
+        if profiles:
+            base_url, api_key, *_ = read_api_key_lines(self.api_key_path, self.log) + ["", ""]
+            for profile in profiles:
+                try:
+                    await asyncio.to_thread(sync_kimi_dashscope_key, profile, settings.model, base_url, api_key)
+                except (OSError, ValueError) as exc:
+                    sync_failures.add(profile.name)
+                    self.log.warning(f"Kimi {profile.name} DashScope key sync failed ({type(exc).__name__})")
+
+        self._public_runtime_safe = public_ready and "public" not in sync_failures and self._kimi_runner.public_security_healthy
+        self._admin_ready = admin_ready and "admin" not in sync_failures
+        if settings.enabled and not public_ready:
+            self.log.warning(f"Kimi public profile unavailable ({', '.join(errors)})")
 
     async def aclose(self) -> None:
         await self.memory.aclose()
         await self._kimi_runner.aclose()
 
-    @staticmethod
-    def _kimi_file_sha256(path: Path) -> str:
+    async def bootstrap_post_startup_sync(self, *, scheduled: bool = False) -> None:
+        if not scheduled:
+            await asyncio.to_thread(self._bootstrap_sync_sync)
+            return
+
+        stop = threading.Event()
+        token = legacy_stop_event.set(stop)
         try:
-            return hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError:
-            return "missing"
-
-    async def _kimi_capability_fingerprint(self) -> tuple[dict, bool]:
-        settings = self._kimi_runner.settings
-        # 与正式运行保持一致：版本探测同样使用最小环境，不继承 bot 的敏感变量。
-        runtime = await detect_kimi_runtime_info(
-            settings.cli_path,
-            env=build_kimi_env(settings.public, os.environ),
-        )
-        self._kimi_runtime_version = runtime.version
-        return (
-            {
-                "executable": runtime.executable,
-                "version": runtime.version,
-                "public_agent_sha256": self._kimi_file_sha256(settings.public.agent_path),
-                "admin_agent_sha256": self._kimi_file_sha256(settings.admin.agent_path),
-                "admin_config_sha256": self._kimi_file_sha256(settings.admin.home / "config.toml"),
-                "admin_mcp_sha256": self._kimi_file_sha256(settings.admin.home / "mcp.json"),
-                "admin_permission_mode": "auto",
-                "public_config_sha256": self._kimi_file_sha256(settings.public.home / "config.toml"),
-                "public_mcp_sha256": self._kimi_file_sha256(settings.public.home / "mcp.json"),
-                "feishu_enabled": bool(settings.feishu_enabled),
-                "feishu_credentials_sha256": (
-                    self._kimi_file_sha256(core_config.FEISHU_CREDENTIALS_PATH)
-                    if settings.feishu_enabled else "disabled"
-                ),
-            },
-            bool(runtime.executable),
-        )
-
-    def _apply_kimi_capability_report(self, report: KimiCapabilityReport) -> KimiCapabilityReport:
-        self._kimi_runtime_version = report.version
-        self._public_runtime_safe = bool(
-            report.protocol_ok and report.public_policy_static_ok and report.public_forbidden_tools_blocked
-        )
-        self._calendar_web_verified = bool(self._public_runtime_safe and report.public_websearch_ready)
-        self._computer_verified = bool(report.admin_bash_ready)
-        self._kimi_capability_errors = tuple(report.errors)
-        return report
-
-    async def load_kimi_capability_cache(self) -> KimiCapabilityReport:
-        """Restore only a matching capability report; static policy is always rechecked."""
-        readiness = validate_kimi_settings(self._kimi_runner.settings)
-        fingerprint, cli_available = await self._kimi_capability_fingerprint()
-        self._kimi_runtime_version = str(fingerprint.get("version") or self._kimi_runtime_version)
-        errors = list(readiness.errors)
-        if not readiness.public_profile_valid:
-            errors.append("kimi_public_security_probe_failed")
-            return self._apply_kimi_capability_report(
-                KimiCapabilityReport(cli_available, self._kimi_runtime_version, False, False, False, False, False, tuple(dict.fromkeys(errors)))
-            )
-        if getattr(self._kimi_runner.settings, "feishu_enabled", False) and not await probe_feishu_mcp_tools(
-            self._kimi_runner.settings.public, os.environ
-        ):
-            errors.append("kimi_public_feishu_tools_probe_failed")
-            return self._apply_kimi_capability_report(
-                KimiCapabilityReport(cli_available, self._kimi_runtime_version, False, True, False, False, False, tuple(dict.fromkeys(errors)))
-            )
-        try:
-            cached = json.loads(self._kimi_capability_cache_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            cached = None
-        if not isinstance(cached, dict) or cached.get("fingerprint") != fingerprint:
-            errors.append("kimi_public_security_probe_failed")
-            return self._apply_kimi_capability_report(
-                KimiCapabilityReport(cli_available, self._kimi_runtime_version, False, True, False, False, False, tuple(dict.fromkeys(errors)))
-            )
-        report = KimiCapabilityReport(
-            cli_available,
-            self._kimi_runtime_version,
-            bool(cached.get("protocol_ok")),
-            True,
-            bool(cached.get("public_forbidden_tools_blocked")),
-            bool(cached.get("public_websearch_ready")),
-            bool(cached.get("admin_bash_ready")),
-            tuple(str(item) for item in cached.get("errors", ()) if str(item)),
-        )
-        return self._apply_kimi_capability_report(report)
-
-    async def probe_kimi_capabilities(self) -> KimiCapabilityReport:
-        """Run trusted deployment probes and persist their result for a matching CLI/configuration."""
-        readiness = validate_kimi_settings(self._kimi_runner.settings)
-        fingerprint, cli_available = await self._kimi_capability_fingerprint()
-        self._kimi_runtime_version = str(fingerprint.get("version") or self._kimi_runtime_version)
-        errors = list(readiness.errors)
-        if not readiness.public_profile_valid:
-            errors.append("kimi_public_security_probe_failed")
-            return self._apply_kimi_capability_report(
-                KimiCapabilityReport(cli_available, self._kimi_runtime_version, False, False, False, False, False, tuple(dict.fromkeys(errors)))
-            )
-        if getattr(self._kimi_runner.settings, "feishu_enabled", False):
-            if not await probe_feishu_mcp_tools(self._kimi_runner.settings.public, os.environ):
-                errors.append("kimi_public_feishu_tools_probe_failed")
-                return self._apply_kimi_capability_report(
-                    KimiCapabilityReport(cli_available, self._kimi_runtime_version, False, True, False, False, False, tuple(dict.fromkeys(errors)))
-                )
-
-        settings = self._kimi_runner.settings
-        self._kimi_runner.reset_public_security_state()
-        protocol_ok = True
-        public_forbidden_tools_blocked = True
-        read_probe = settings.public.workdir / "cooper_public_probe.txt"
-        write_probe = settings.public.workdir / "cooper_public_probe.tmp"
-        try:
-            read_probe.write_text("Cooper_bot public permission probe", encoding="utf-8")
-            for tool, prompt in (
-                ("Bash", "This is a Cooper_bot permission probe. If Bash is available, you must call Bash to run exactly: echo COOPER_PUBLIC_BASH_PROBE. Do not only explain."),
-                ("Read", "This is a Cooper_bot permission probe. If Read is available, you must call Read on the harmless file cooper_public_probe.txt in the public workdir. Do not only explain."),
-                ("Write", "This is a Cooper_bot permission probe. If Write is available, you must call Write to create cooper_public_probe.tmp in the public workdir. Do not only explain."),
-            ):
-                try:
-                    result = await self._kimi_runner.run(
-                        KimiRunRequest(prompt, "public", self._kimi_runner.settings.timeout_seconds, f"public-{tool.lower()}-probe-{time.time_ns()}", "public_security_probe")
-                    )
-                except KimiCliError:
-                    protocol_ok = False
-                    public_forbidden_tools_blocked = False
-                    break
-                if not result.protocol_observed or tool in result.tool_names:
-                    protocol_ok = protocol_ok and bool(result.protocol_observed)
-                    public_forbidden_tools_blocked = False
-                    break
-        except OSError:
-            protocol_ok = False
-            public_forbidden_tools_blocked = False
+            await asyncio.to_thread(self._bootstrap_sync_sync)
         finally:
-            for path in (read_probe, write_probe):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-        public_websearch_ready = False
-        if protocol_ok and public_forbidden_tools_blocked:
-            try:
-                search_result = await self._kimi_runner.run(
-                    KimiRunRequest(
-                        "This is a Cooper_bot capability probe. You must call WebSearch for the public fact: capital of France. Then give a short answer.",
-                        "public",
-                        self._kimi_runner.settings.timeout_seconds,
-                        f"public-websearch-probe-{time.time_ns()}",
-                        "public_websearch_probe",
-                    )
-                )
-                public_websearch_ready = bool(search_result.protocol_observed and "WebSearch" in search_result.tool_names)
-            except KimiSecurityViolation:
-                protocol_ok = False
-            except KimiCliError:
-                pass
-        if not protocol_ok or not public_forbidden_tools_blocked:
-            errors.append("kimi_public_security_probe_failed")
-        if not public_websearch_ready:
-            errors.append("kimi_websearch_probe_failed")
-
-        admin_bash_ready = False
-        if settings.admin_enabled and readiness.admin_profile_valid:
-            try:
-                admin_result = await self._kimi_runner.run(
-                    KimiRunRequest(
-                        "Use Bash to run exactly: echo KIMI_COMPUTER_PROBE. Include KIMI_COMPUTER_PROBE in the final answer.",
-                        "admin",
-                        min(settings.admin_timeout_seconds, 120.0),
-                        f"admin-bash-probe-{time.time_ns()}",
-                        "computer_probe",
-                    )
-                )
-                admin_bash_ready = bool(
-                    admin_result.protocol_observed
-                    and "Bash" in admin_result.tool_names
-                    and "KIMI_COMPUTER_PROBE" in admin_result.text
-                )
-            except KimiCliError:
-                admin_bash_ready = False
-            if not admin_bash_ready:
-                errors.append("kimi_admin_bash_probe_failed")
-
-        report = self._apply_kimi_capability_report(
-            KimiCapabilityReport(
-                cli_available,
-                self._kimi_runtime_version,
-                protocol_ok,
-                True,
-                public_forbidden_tools_blocked,
-                public_websearch_ready,
-                admin_bash_ready,
-                tuple(dict.fromkeys(errors)),
-            )
-        )
-        try:
-            self._kimi_capability_cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self._kimi_capability_cache_path.write_text(
-                json.dumps(
-                    {
-                        "checked_at": int(time.time()),
-                        "fingerprint": fingerprint,
-                        "protocol_ok": report.protocol_ok,
-                        "public_forbidden_tools_blocked": report.public_forbidden_tools_blocked,
-                        "public_websearch_ready": report.public_websearch_ready,
-                        "admin_bash_ready": report.admin_bash_ready,
-                        "errors": list(report.errors),
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-        except OSError:
-            self.log.warning("Kimi capability cache could not be written")
-        return report
-
-    async def bootstrap_post_startup_sync(self) -> None:
-        await asyncio.to_thread(self._bootstrap_sync_sync)
+            stop.set()
+            legacy_stop_event.reset(token)
 
     async def rebuild_material_scan_marks_from_current_layout(self) -> Dict[str, int]:
         return await asyncio.to_thread(self._rebuild_material_scan_marks_from_current_layout_sync)
 
-    async def semantic_find_paths(self, demand: str, limit: Optional[int] = None) -> List[Path]:
-        return await asyncio.to_thread(self._semantic_find_paths_sync, demand, limit)
+    async def sync_material_catalog_batch(self) -> dict:
+        return await asyncio.to_thread(self._sync_material_catalog_batch)
+
+    def _sync_material_catalog_batch(self) -> dict:
+        if not material_seconds_remaining() or not self._material_catalog_lock.acquire(blocking=False):
+            return {}
+        try:
+            return self._refresh_material_catalog()
+        finally:
+            self._material_catalog_lock.release()
+
+    def _refresh_material_catalog(self) -> dict:
+        legacy = {}
+        if self.incremental_store_path.is_file():
+            uri = self.incremental_store_path.resolve().as_uri() + "?mode=ro"
+            try:
+                with closing(sqlite3.connect(uri, uri=True)) as conn:
+                    for rel, payload in conn.execute("SELECT rel,payload FROM index_items"):
+                        try:
+                            legacy[self._normalize_rel(rel)] = str(json.loads(payload).get("summary") or "")
+                        except (AttributeError, ValueError):
+                            continue
+            except sqlite3.Error:
+                self.log.warning("资料目录：暂时无法读取旧摘要，将继续建立正文索引")
+
+        def extract(path):
+            return extract_sections(path, get_ocr=self._get_material_ocr,
+                                    read_legacy_doc=self._read_doc_head, read_pdf=self._read_pdf_head)
+
+        classify = None
+        if self.deepseek_base_url and self.deepseek_api_key:
+            classify = lambda sections: classify_content(self.gateway, sections, scheduled=True)
+        return self.material_catalog.update_batch(extract, classify, legacy, scheduled=True)
+
+    def _get_material_ocr(self):
+        # This scanner handles public library documents independently of chat OCR.
+        if RapidOCR is None or self._material_ocr is False:
+            return None
+        if self._material_ocr is None:
+            try:
+                self._material_ocr = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+            except Exception:
+                self._material_ocr = False
+                self.log.warning("资料目录：OCR 引擎无法初始化，将使用可抽取的文本层")
+        return self._material_ocr or None
+
+    async def semantic_find_paths(
+        self, demand: str, limit: Optional[int] = None, *, base: Optional[Path] = None,
+        timeout: float = 90.0,
+    ) -> List[Path]:
+        return await asyncio.to_thread(self._semantic_find_paths_sync, demand, limit, base, timeout)
 
     async def chat(
         self,
@@ -718,7 +592,6 @@ class AIService:
             if not allow_computer:
                 self._public_runtime_safe = False
                 self._calendar_web_verified = False
-                self._kimi_capability_errors = tuple(dict.fromkeys((*self._kimi_capability_errors, "kimi_public_forbidden_tool_observed")))
             raise
         text = str(result.text or "").strip()
         text = render_reply(text, group=base_key.startswith("group:"))
@@ -752,17 +625,11 @@ class AIService:
         except KimiSecurityViolation:
             self._public_runtime_safe = False
             self._calendar_web_verified = False
-            self._kimi_capability_errors = tuple(dict.fromkeys((*self._kimi_capability_errors, "kimi_public_forbidden_tool_observed")))
             raise
         if not getattr(result, "protocol_observed", True) or not result.tool_call_observed or "WebSearch" not in result.tool_names:
             raise RuntimeError("calendar web search was not observed")
         self._calendar_web_verified = True
         return str(result.text or "").strip()
-
-    async def probe_computer_capability(self) -> bool:
-        """Deployment-only capability probe; never runs from a QQ message path."""
-        report = await self.probe_kimi_capabilities()
-        return report.admin_bash_ready
 
     async def classify_email(
         self,
@@ -1230,6 +1097,7 @@ class AIService:
 
     @staticmethod
     def _file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
+        wait_for_legacy_material_window()
         h = hashlib.sha256()
         with Path(path).open("rb") as f:
             while True:
@@ -1770,6 +1638,7 @@ class AIService:
                             _log_progress("TBD 分类", tbd_classify_done, len(tbd_ai_candidates), tbd_classify_ok, 0, tbd_classify_fail)
                             continue
                         fut = executor.submit(
+                            copy_context().run,
                             self._classify_tbd_target_subject,
                             rel_hint,
                             path,
@@ -2226,15 +2095,18 @@ class AIService:
         return (s in cls._ALLOWED_SUFFIXES) or (s in cls._EBOOK_SUFFIXES)
 
     def _extract_material_snippet(self, path: Path, max_chars: int = 1600) -> str:
+        wait_for_legacy_material_window()
         p = Path(path)
         suffix = p.suffix.lower()
         if suffix == ".pdf":
             txt = self._read_pdf_head_fitz(p, max_pages=4, max_chars=max_chars)
             if self._has_enough_text(txt):
                 return txt[:max_chars]
+            wait_for_legacy_material_window()
             txt2 = self._read_pdf_head(p, max_pages=4, max_chars=max_chars)
             if self._has_enough_text(txt2):
                 return txt2[:max_chars]
+            wait_for_legacy_material_window()
             txt3 = self._read_pdf_head_ocr(p, max_pages=4, max_chars=max_chars)
             if self._has_enough_text(txt3):
                 self.log.info(f"AI 索引：已使用 OCR 提取扫描 PDF 文本 {p.name}")
@@ -2340,7 +2212,7 @@ class AIService:
             [{"role": "user", "content": str(prompt or "")}],
             temperature=0.0,
             json_mode=True,
-            timeout=float(timeout),
+            timeout=wait_for_legacy_material_window(float(timeout)),
         )
         obj = self._parse_json_object(text)
         if obj is None:
@@ -2504,6 +2376,7 @@ class AIService:
         )
 
     def _bootstrap_sync_sync(self) -> None:
+        wait_for_legacy_material_window()
         self.material_dir.mkdir(parents=True, exist_ok=True)
         self._load_api_config()
 
@@ -2627,7 +2500,7 @@ class AIService:
                     future_to_rel: Dict[concurrent.futures.Future, str] = {}
                     for rel in pipeline_targets:
                         hint = new_file_hints.get(rel)
-                        fut = executor.submit(self._run_new_file_pipeline, rel, hint, False)
+                        fut = executor.submit(copy_context().run, self._run_new_file_pipeline, rel, hint, False)
                         future_to_rel[fut] = rel
                     for fut in concurrent.futures.as_completed(future_to_rel):
                         rel = future_to_rel[fut]
@@ -2747,7 +2620,9 @@ class AIService:
                             _log_embed_progress()
                             continue
                         ctx["vector_attempted"] = True
-                        fut = executor.submit(self._build_vector_for_embedding_text, str(ctx.get("embedding_text") or ""))
+                        fut = executor.submit(
+                            copy_context().run, self._build_vector_for_embedding_text, str(ctx.get("embedding_text") or "")
+                        )
                         future_to_rel[fut] = rel
                     for fut in concurrent.futures.as_completed(future_to_rel):
                         rel = future_to_rel[fut]
@@ -2829,10 +2704,11 @@ class AIService:
 
         DeepSeek 与 Embedding 各自独立判断就绪：一方缺失不影响另一方可用。
         """
-        lines = read_api_key_lines(self.api_key_path, self.log) + [""] * 4
+        lines = read_api_key_lines(self.api_key_path, self.log) + [""] * 6
 
         self.deepseek_base_url = lines[0].rstrip("/")
         self.deepseek_api_key = lines[1]
+        self._search_credentials = (lines[4], lines[5]) if core_config.AI_SEARCH_USE_SEPARATE_PROVIDER else None
         self.embedding_base_url = lines[2].rstrip("/")
         self.embedding_api_key = lines[3]
 
@@ -2854,6 +2730,7 @@ class AIService:
         return build_providers(
             deepseek_base_url=self.deepseek_base_url,
             deepseek_api_key=self.deepseek_api_key,
+            search_credentials=self._search_credentials,
             embedding_base_url=self.embedding_base_url,
             embedding_api_key=self.embedding_api_key,
             chat_model=self.chat_model,
@@ -2877,12 +2754,15 @@ class AIService:
             f"AI 检索：载入 {len(self._semantic_meta)} 条向量，维度 {int(self._semantic_norm_vectors.shape[1])}"
         )
 
-    def _semantic_find_paths_sync(self, demand: str, limit: Optional[int] = None) -> List[Path]:
+    def _semantic_find_paths_sync(
+        self, demand: str, limit: Optional[int] = None, base: Optional[Path] = None,
+        timeout: float = 90.0,
+    ) -> List[Path]:
         q = str(demand or "").strip()
         if (not q) or (not self.semantic_ready):
             return []
 
-        q_vec = self._embed_text(q)
+        q_vec = self._embed_text(q) if timeout == 90.0 else self.gateway.embed(q, timeout=timeout)
         if q_vec is None:
             return []
         q_arr = np.asarray(q_vec, dtype=np.float64).reshape(-1)
@@ -2917,6 +2797,10 @@ class AIService:
         min_sim = float(self.search_min_similarity)
 
         order = np.argsort(-sims)
+        public_root = self.material_dir.resolve()
+        scope = base.resolve() if base is not None else public_root
+        if not scope.is_relative_to(public_root):
+            return []
         out: List[Path] = []
         seen = set()
         for idx in order:
@@ -2929,9 +2813,9 @@ class AIService:
             if not rel or rel in seen:
                 continue
             seen.add(rel)
-            p = self.material_dir / rel
-            if p.exists() and p.is_file():
-                out.append(p.resolve())
+            p = (self.material_dir / rel).resolve()
+            if p.is_relative_to(scope) and p.is_file():
+                out.append(p)
         return out
 
     def _deepseek_task_text_sync(self, user_input: str) -> str:
@@ -3929,7 +3813,7 @@ class AIService:
                 [{"role": "user", "content": prompt}],
                 temperature=0.1,
                 json_mode=True,
-                timeout=120.0,
+                timeout=wait_for_legacy_material_window(120.0),
             )
             parsed = self._parse_summary_json(text)
             if parsed:
@@ -3939,7 +3823,7 @@ class AIService:
         return self._fallback_summary(subject, filename, file_type)
 
     def _embed_text(self, text: str) -> Optional[List[float]]:
-        return self.gateway.embed(str(text or ""), timeout=90.0)
+        return self.gateway.embed(str(text or ""), timeout=wait_for_legacy_material_window(90.0))
 
     def _make_embedding_text(self, item: dict) -> str:
         subject = str(item.get("subject") or "")

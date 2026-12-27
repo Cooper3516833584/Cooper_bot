@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from asyncio import CancelledError
+import hashlib
 from io import BytesIO
 import json
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ import pytest
 from cooper_bot.modules.wechat_mp import service as service_module
 from cooper_bot.modules.wechat_mp.api import WeChatError, WeChatOutcomeUnknown
 from cooper_bot.modules.wechat_mp.editor import ArticleEditor, EditedArticle, UnsafeEditError
-from cooper_bot.modules.wechat_mp.media import MediaError
+from cooper_bot.modules.wechat_mp.media import MediaError, QQImageReader
 from cooper_bot.modules.wechat_mp.service import (
     COVER_FILENAME, TAIL_FILENAMES, UNKNOWN_DRAFT_TEXT, WeChatDraftService,
 )
@@ -53,11 +54,14 @@ class FakeAPI:
         self.cover_uploads = 0
         self.closed = False
         self.add_error = None
+        self.source_group_id = 90
 
     async def call(self, action, params, timeout=8.0):
         self.calls.append((action, params))
         if action == "get_msg":
-            return ok({"message": [{"type": "forward", "data": {"id": "forward-1"}}]})
+            return ok({"message_id": params["message_id"], "user_id": 8, "self_id": 2,
+                       "message_type": "group" if self.source_group_id else "private", "group_id": self.source_group_id,
+                       "message": [{"type": "forward", "data": {"id": "forward-1"}}]})
         if action == "get_forward_msg":
             return response_for(self.messages)
         return None
@@ -155,6 +159,7 @@ async def test_group_draft_command_requires_enabled_manuscript_review(tmp_path, 
     evt = command_event()
     evt["message_type"] = "group" if group_id is not None else "private"
     evt["group_id"] = group_id
+    api.source_group_id = group_id
     reply = Recorder()
     await service.handle_command(api, ctx, evt, "", reply=reply, logsvc=None)
     await service.wait_idle()
@@ -174,7 +179,7 @@ async def test_draft_per_article_styles_assets_cover_reuse_and_idempotent_replay
     await service.handle_command(api, context(), command_event(), "", reply=reply,
                                  logsvc=SimpleNamespace(log=SimpleNamespace(info=lambda *_: None)))
     await service.wait_idle()
-    assert reply.messages[0] == "已收到，正在处理公众号快讯。"
+    assert reply.messages[0] == "已收到，正在排版公众号稿件。"
     assert len(api.drafts) == 2
     first, second = api.drafts
     assert first["title"] == "快讯 | 第一篇" and second["title"] == "快讯 | 第二篇"
@@ -395,3 +400,162 @@ async def test_permission_usage_no_tag_and_disabled_path_never_schedule(tmp_path
     await service2.handle_command(no_tag, context(), command_event(), "", reply=reply, logsvc=log)
     await service2.wait_idle()
     assert "没有找到" in reply.messages[-1] and not no_tag.drafts
+
+
+def text_part(text):
+    return {"type": "text", "data": {"text": text}}
+
+
+def picture_part(name, *, as_file=False):
+    if as_file:
+        return {"type": "file", "data": {"file": name, "file_id": name, "file_size": "100",
+                                           "url": "https://untrusted.invalid/unused"}}
+    return {"type": "image", "data": {"file": name, "url": f"https://gchat.qpic.cn/{name}"}}
+
+
+class SampleAPI(FakeAPI):
+    def __init__(self, nodes, *, direct=False):
+        super().__init__()
+        self.nodes = nodes
+        self.direct = direct
+
+    async def call(self, action, params, timeout=8.0):
+        if action == "get_group_file_url":
+            self.calls.append((action, params))
+            return ok({"url": f"https://gchat.qpic.cn/{params['file_id']}"})
+        response = await super().call(action, params, timeout=timeout)
+        if action == "get_msg" and self.direct:
+            response["data"]["message"] = self.nodes[0]
+        if action == "get_forward_msg":
+            return ok({"messages": [{"message": node} for node in self.nodes]})
+        return response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nodes,title,lines", [
+    ([[picture_part("morning.jpg")], [text_part("评论区：文字来自群友")],
+      [text_part("#早安华中大#\n\n晨光照在长阶上\n树影落进窗里\n\n今日编辑：甲")]],
+     "晨光照在长阶上", "晨光照在长阶上<br />树影落进窗里"),
+    ([[text_part("#在这个冬日# 【冬日活动】\n\n活动安排\n一、领取卡片\n二、写下心愿\n\n策划：甲\n美工：乙")]],
+     "冬日活动", "活动安排<br />一、领取卡片<br />二、写下心愿"),
+    ([[text_part("【访客指引】\n\n从校门进入，按编号 <3 的标记行走。\nhttps://example.test/?x=1&y=2")]],
+     "访客指引", "编号 &lt;3 的标记行走。<br />https://example.test/?x=1&amp;y=2"),
+])
+async def test_media_group_shapes_keep_original_lines(tmp_path, nodes, title, lines):
+    api = SampleAPI(nodes, direct=title == "访客指引")
+    model_calls = []
+    gateway = SimpleNamespace(chat=lambda *a, **kw: model_calls.append(a))
+    service, _ = make_service(tmp_path, api=api, editor=ArticleEditor(gateway))
+    reply = Recorder()
+    await service.handle_command(api, context(), command_event(), "", reply=reply, logsvc=None)
+    await service.wait_idle()
+
+    draft, = api.drafts
+    assert draft["title"] == title and draft["digest"] and lines in draft["content"]
+    assert "快讯 |" not in draft["title"] and "评论区" not in draft["content"]
+    assert not model_calls
+    if title == "晨光照在长阶上":
+        assert draft["content"].index("body-1") < draft["content"].index(lines)
+        assert "今日编辑：甲" in draft["content"]
+
+
+@pytest.mark.asyncio
+async def test_snow_gallery_uses_both_qq_images_and_jpg_file_nodes_in_order(tmp_path, monkeypatch):
+    nodes = [[picture_part(f"snow-{i}.jpg", as_file=i < 7)] for i in range(9)]
+    nodes += [[text_part("#雪在华中大# 【雪地图库】\n九张照片。")], [text_part("📷：甲、乙")]]
+    api = SampleAPI(nodes)
+    downloaded = []
+
+    async def fetch(url):
+        downloaded.append(url.rsplit("/", 1)[1])
+        buffer = BytesIO()
+        Image.new("RGB", (40, 30), (len(downloaded) * 20, 80, 130)).save(buffer, format="JPEG")
+        return buffer.getvalue()
+
+    reader = QQImageReader()
+    monkeypatch.setattr(reader, "_fetch", fetch)
+    service, _ = make_service(tmp_path, api=api, reader=reader)
+    reply = Recorder()
+    await service.handle_command(api, context(), command_event(), "", reply=reply, logsvc=None)
+    await service.wait_idle()
+
+    assert downloaded == [f"snow-{i}.jpg" for i in range(9)]
+    assert [params for action, params in api.calls if action == "get_group_file_url"] == [
+        {"group_id": 90, "file_id": f"snow-{i}.jpg"} for i in range(7)
+    ]
+    draft, = api.drafts
+    assert draft["title"] == "雪地图库"
+    assert draft["content"].index('body-9"') < draft["content"].index("九张照片。")
+    assert "📷：甲、乙" in draft["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actual_format,creates_draft", [("PNG", True), ("GIF", False)])
+async def test_data_column_requires_a_real_png_or_jpeg_attachment(tmp_path, monkeypatch, actual_format, creates_draft):
+    api = SampleAPI([[text_part("#数据华中大# 【校园调查】\n统计结果见图。"),
+                      picture_part("chart.png", as_file=True)]])
+    reader = QQImageReader()
+
+    async def fetch(url):
+        assert url == "https://gchat.qpic.cn/chart.png"
+        buffer = BytesIO()
+        Image.new("RGB", (40, 30)).save(buffer, format=actual_format)
+        return buffer.getvalue()
+
+    monkeypatch.setattr(reader, "_fetch", fetch)
+    service, _ = make_service(tmp_path, api=api, reader=reader)
+    reply = Recorder()
+    await service.handle_command(api, context(), command_event(), "", reply=reply, logsvc=None)
+    await service.wait_idle()
+
+    if creates_draft:
+        assert len(api.drafts) == 1 and api.images[0][2] == "image/png"
+        assert api.drafts[0]["content"].index("统计结果见图。") < api.drafts[0]["content"].index('body-1"')
+    else:
+        assert not api.drafts and not api.images and not api.cover_uploads
+        assert "第 1 张配图" in reply.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_mixed_package_preserves_legacy_quick_news_state_key(tmp_path):
+    api = SampleAPI([[text_part("#晚安华中大#\n\n灯火落在湖边。\n\n今日编辑：甲")],
+                     [text_part("#快讯# 【旧快讯】\n迁移前已生成的正文。")]])
+    service, _ = make_service(tmp_path, api=api)
+    old_job = hashlib.sha256(b"wx-test\nroot").hexdigest()
+    await service._set_article_status(old_job, "1", "done", media_id="original-1")
+    reply = Recorder()
+    for _ in range(2):
+        await service.handle_command(api, context(), command_event(), "", reply=reply, logsvc=None)
+        await service.wait_idle()
+
+    assert [draft["title"] for draft in api.drafts] == ["灯火落在湖边。"]
+    assert "此前已生成公众号草稿，草稿ID：original-1" in reply.messages[-1]
+    assert "此前已生成公众号草稿，草稿ID：draft-1" in reply.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_cross_group_quote_is_rejected_before_expanding_or_downloading(tmp_path):
+    api = SampleAPI([[text_part("#关注# 【别群稿件】\n正文。"), picture_part("photo.jpg", as_file=True)]])
+    api.source_group_id = 91
+    service, _ = make_service(tmp_path, api=api, allowed_group_ids=(90, 91))
+    reply = Recorder()
+    await service.handle_command(api, context(), command_event(), "", reply=reply, logsvc=None)
+    await service.wait_idle()
+
+    assert [action for action, _ in api.calls] == ["get_msg"]
+    assert "当前会话" in reply.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_image_between_two_articles_does_not_block_other_article(tmp_path):
+    api = SampleAPI([[text_part("#关注# 【前篇】\n正文。")], [picture_part("unassigned.jpg")],
+                     [text_part("#慢讯# 【后篇】\n正文。")], [text_part("#专题# 【独立篇】\n正文。")]])
+    reader = FakeReader()
+    service, _ = make_service(tmp_path, api=api, reader=reader)
+    reply = Recorder()
+    await service.handle_command(api, context(), command_event(), "", reply=reply, logsvc=None)
+    await service.wait_idle()
+
+    assert [draft["title"] for draft in api.drafts] == ["独立篇"]
+    assert not reader.refs
+    assert reply.messages[-1].count("附件归属不明确") == 2

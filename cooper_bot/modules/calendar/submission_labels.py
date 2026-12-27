@@ -32,6 +32,7 @@ class SubmissionLabelService:
         self.group_id = SUBMISSION_LABEL_GROUP_ID
         self.db_path = Path(db_path) if db_path is not None else DATABASES_DIR / "submission_labels.sqlite3"
         self._lock = asyncio.Lock()
+        self.followup = None
 
     def _db(self, operation, *args):
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -76,10 +77,12 @@ class SubmissionLabelService:
                           AND (newer.marked_at, newer.group_seq, newer.id) > (label.marked_at, label.group_seq, label.id)
                     );
             """)
+            if self.followup is not None:
+                self.followup.ensure_schema(conn)
             with conn:
                 return operation(conn, *args)
 
-    async def publish(self, api, bot_id, source_group_id, body):
+    async def publish(self, api, bot_id, source_group_id, body, *, origin=None):
         segments = [{"type": "text", "data": {"text": f"{body}\n\n\n{_OPTIONS}"}}]
         try:
             async with self._lock:
@@ -93,6 +96,7 @@ class SubmissionLabelService:
                 stamp, group_seq = await self._publication_info(api, bot_id, mid, stamp)
                 await asyncio.to_thread(
                     self._db, self._record_mirror, (bot_id, self.group_id, str(mid), source_group_id, stamp, group_seq, body),
+                    origin,
                 )
         except Exception as error:
             self.log.warning(f"疑似投稿标注群转发或登记失败 ({type(error).__name__})")
@@ -108,13 +112,15 @@ class SubmissionLabelService:
             return fallback_stamp, 0
         return positive_id(data.get("time")) or fallback_stamp, positive_id(data.get("real_seq")) or 0
 
-    @staticmethod
-    def _record_mirror(conn, row):
-        conn.execute("""
+    def _record_mirror(self, conn, row, origin):
+        cursor = conn.execute("""
             INSERT OR IGNORE INTO submission_mirrors
                 (bot_id, group_id, message_id, source_group_id, published_at, group_seq, body)
             VALUES (?, ?, ?, ?, ?, ?, ?)
         """, row)
+        if (cursor.rowcount == 1 and origin is not None and self.followup is not None
+                and row[3] == self.followup.group_id):
+            self.followup.record_source(conn, cursor.lastrowid, origin)
 
     async def observe_event(self, api, event):
         if (event.get("post_type") != "message" or event.get("message_type") != "group"
@@ -162,8 +168,7 @@ class SubmissionLabelService:
             if not _acknowledged(response):
                 self.log.warning("疑似投稿标注已保存，确认回复未送达")
 
-    @staticmethod
-    def _record_label(conn, bot_id, group_id, quoted, mid, user_id, stamp, group_seq, choice, label):
+    def _record_label(self, conn, bot_id, group_id, quoted, mid, user_id, stamp, group_seq, choice, label):
         if quoted:
             target = conn.execute(
                 "SELECT id, message_id FROM submission_mirrors WHERE bot_id=? AND group_id=? AND message_id=?",
@@ -182,4 +187,6 @@ class SubmissionLabelService:
                 (bot_id, group_id, message_id, mirror_id, user_id, marked_at, group_seq, choice, label)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (bot_id, group_id, mid, target[0], user_id, stamp, group_seq, choice, label))
+        if cursor.rowcount == 1 and self.followup is not None:
+            self.followup.record_label(conn, target[0], cursor.lastrowid, stamp, choice)
         return target[1] if cursor.rowcount == 1 else None

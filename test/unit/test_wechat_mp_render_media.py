@@ -11,7 +11,7 @@ import pytest
 from cooper_bot.modules.wechat_mp.content import ImageBlock, ImageRef, TextBlock
 from cooper_bot.modules.wechat_mp.editor import AUTHOR, EditedArticle
 from cooper_bot.modules.wechat_mp import media
-from cooper_bot.modules.wechat_mp.media import MediaError, QQImageReader, WECHAT_UPLOAD_BYTES, prepare_image
+from cooper_bot.modules.wechat_mp.media import MAX_UPLOAD_EDGE, MediaError, QQImageReader, WECHAT_UPLOAD_BYTES, prepare_image
 from cooper_bot.modules.wechat_mp.render import (
     RenderError, draft_article, final_title, render_article,
 )
@@ -47,6 +47,26 @@ def test_render_source_below_editor_with_same_centered_style():
     assert html.index("活动举行。") < html.index("编辑：") < html.index("来源：") < html.index("<img")
 
 
+@pytest.mark.parametrize("quick_news", [False, True])
+def test_article_trailing_credits_are_grouped_after_body_images(quick_news):
+    article = edited(
+        TextBlock("正文一。\n来源：此处是正文中的引注"),
+        ImageBlock(ImageRef("first")),
+        TextBlock("正文二。\n\n活动地点：东操场\n\n笔者：甲\n审改：乙\n统筹：戊"),
+        ImageBlock(ImageRef("last")),
+        TextBlock("特邀审稿读者：丙&丁"),
+    )
+    html = render_article(article, {"first": "https://img/first", "last": "https://img/last"},
+                          "https://img/tail", quick_news=quick_news)
+    footer = ('text-align:center;font-size:14px;line-height:1.6;color:#b2b2b2;">笔者：甲<br />审改：乙'
+              '<br />统筹：戊<br />特邀审稿读者：丙&amp;丁</p>')
+    assert html.index("正文一。") < html.index("来源：此处是正文中的引注") < html.index("https://img/first")
+    assert html.index("https://img/first") < html.index("正文二。") < html.index("活动地点：东操场")
+    assert html.index("活动地点：东操场") < html.index("https://img/last")
+    assert html.index("https://img/last") < html.index(footer) < html.index("https://img/tail")
+    assert html.count("笔者：甲") == 1
+
+
 def test_title_prefix_and_length_limit():
     assert final_title("校园活动举行") == "快讯 | 校园活动举行"
     title = final_title("一" * 27)
@@ -74,6 +94,29 @@ async def test_qq_reader_refreshes_expired_group_image_or_uses_napcat(monkeypatc
     refresh.assert_awaited_once_with(api, old)
     api.call.assert_awaited_once_with("get_image", {"file": "pic"}, timeout=20.0)
     assert fetch.await_args_list == [call(old), call(fresh), call(cache)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url,download", [
+    ("https://gchat.qpic.cn/verified-file", True),
+    ("https://gchat.qpic.cn.invalid/file", False),
+    ("file:///C:/invalid/photo.jpg", False),
+])
+async def test_private_image_attachment_uses_only_the_qq_file_url(monkeypatch, url, download):
+    api = SimpleNamespace(call=AsyncMock(return_value={"status": "ok", "retcode": 0, "data": {"url": url}}))
+    reader = QQImageReader()
+    fetch = AsyncMock(return_value=b"file bytes")
+    monkeypatch.setattr(reader, "_fetch", fetch)
+    ref = ImageRef("1", url="https://ignored.invalid/file", file_id="verified-file", attachment_scope="private:52")
+
+    if download:
+        assert await reader.read(api, ref) == b"file bytes"
+        fetch.assert_awaited_once_with(url)
+    else:
+        with pytest.raises(MediaError, match="无法从 QQ 获取图片附件"):
+            await reader.read(api, ref)
+        fetch.assert_not_awaited()
+    api.call.assert_awaited_once_with("get_private_file_url", {"file_id": "verified-file"}, timeout=20.0)
 
 
 def test_draft_payload_has_fixed_author_and_only_expected_fields():
@@ -109,6 +152,18 @@ def test_small_png_and_jpeg_pass_through_and_large_png_is_prepared_below_limit()
     assert prepared.content_type in ("image/png", "image/jpeg")
     with Image.open(BytesIO(prepared.data)) as image:
         assert image.width > 0 and image.height > 0
+
+
+@pytest.mark.parametrize("size", [(8960, 5040), (180, 3200)])
+def test_large_pixel_dimensions_are_reduced_even_when_source_is_under_upload_byte_limit(size):
+    raw = _image_bytes(size, mode="RGBA")
+    assert len(raw) < WECHAT_UPLOAD_BYTES
+    prepared = prepare_image(raw, "chart.png", attachment=True)
+    assert prepared.size < WECHAT_UPLOAD_BYTES
+    with Image.open(BytesIO(prepared.data)) as image:
+        assert max(image.size) <= MAX_UPLOAD_EDGE
+        assert image.width / image.height == pytest.approx(size[0] / size[1], rel=0.01)
+        assert image.mode == "RGBA"
 
 
 def test_animated_and_corrupt_images_are_rejected():

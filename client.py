@@ -3,11 +3,14 @@ import os
 import asyncio
 import json
 import time
+from datetime import datetime
+
 import websockets
 from copy import deepcopy
 from typing import Dict, Set
 
 from cooper_bot.core.logger import Logger
+from cooper_bot.core import config as core_config
 from cooper_bot.core.config import (
     WS_URI,
     HTTP_BASE,
@@ -27,6 +30,8 @@ from cooper_bot.core.config import (
 from cooper_bot.core.router import build_ctx, get_text
 from cooper_bot.core.onebot import OneBotAPI
 from cooper_bot.modules.files.filesvc import FileService
+from cooper_bot.modules.files.material_schedule import material_window
+from cooper_bot.modules.files.upload_staging import cleanup_loop as cleanup_upload_staging_loop
 from cooper_bot.modules.logging.logsvc import LogService
 from cooper_bot.commands.commands import dispatch, BotState, conv_key, notify_admin_error, _STATE_TTL_PENDING_HANDIN_SECONDS
 from cooper_bot.modules.permissions.permsvc import PermService
@@ -40,6 +45,7 @@ from cooper_bot.modules.calendar.editorial_replica import create_replica
 from cooper_bot.modules.calendar.group_speech import GroupSpeechService
 from cooper_bot.modules.calendar.manuscript_review import ManuscriptReviewService
 from cooper_bot.modules.calendar.submission import GROUP_ID as SUBMISSION_GROUP_ID, SubmissionService
+from cooper_bot.modules.calendar.submission_followup import SubmissionFollowupService
 from cooper_bot.modules.calendar.submission_labels import SubmissionLabelService
 from cooper_bot.modules.calendar.topic_reminder import TopicReminderService
 from cooper_bot.modules.history.historysvc import MessageHistoryService
@@ -67,6 +73,7 @@ REBUILD_MATERIAL_SCAN_MARKS_ON_STARTUP = False
 _INSTANCE_LOCK_HANDLE = None
 # 启动后后台同步任务；由 run_forever() 在退出时统一取消并 await。
 _POST_SYNC_TASK: "asyncio.Task | None" = None
+_MATERIAL_SYNC_TASK: "asyncio.Task | None" = None
 
 
 def _observe_chat_stream(aisvc, vision_skill, data):
@@ -285,6 +292,16 @@ async def run_forever():
             pass
         except (OSError, ValueError) as exc:
             log.warning(f"媒体群稿件规则读取失败 ({type(exc).__name__})")
+    submission_followup = None
+    if submission_service is not None and submission_service.mode == "editors" and media_group_id in manuscript_reviews:
+        review = manuscript_reviews[media_group_id]
+        submission_followup = SubmissionFollowupService.from_config(
+            log, labels=submission_labels, duty=editor_duty_service, review=review, history=history_service,
+        )
+        if submission_followup is not None:
+            submission_labels.followup = submission_followup
+            review.on_draft = submission_followup.record_review
+            log.info("媒体群疑似投稿跟进已启用")
     context_cleanup = asyncio.create_task(history_service.store.cleanup_loop(log))
     wechat_drafts = create_wechat_draft_service(log, aisvc.gateway, allowed_group_ids=manuscript_reviews)
     try:
@@ -305,6 +322,7 @@ async def run_forever():
             topic_reminder_service=topic_reminder_service,
             submission_service=submission_service,
             submission_labels=submission_labels,
+            submission_followup=submission_followup,
             manuscript_reviews=manuscript_reviews,
             editorial_replicas=editorial_replicas,
             wechat_drafts=wechat_drafts,
@@ -331,11 +349,12 @@ async def _run_bot_loop(
     topic_reminder_service=None,
     submission_service=None,
     submission_labels=None,
+    submission_followup=None,
     manuscript_reviews=None,
     editorial_replicas=(),
     wechat_drafts=None,
 ):
-    global _POST_SYNC_TASK
+    global _POST_SYNC_TASK, _MATERIAL_SYNC_TASK
     label_group_id = submission_labels.group_id if submission_labels is not None else None
     manuscript_reviews = manuscript_reviews or {}
     speech_groups = {replica.group_id: replica.speech for replica in editorial_replicas}
@@ -351,13 +370,6 @@ async def _run_bot_loop(
     if topic_reminder_service is not None:
         editorial_schedulers.append(topic_reminder_service)
     editorial_schedulers.extend(replica.topics for replica in editorial_replicas)
-
-    try:
-        kimi_report = await aisvc.load_kimi_capability_cache()
-        if not kimi_report.public_forbidden_tools_blocked:
-            log.warning(f"Kimi public profile blocked pending capability probe (version={kimi_report.version})")
-    except Exception as e:
-        log.warning(f"Kimi capability cache check failed; public profile remains blocked: {e}")
 
     if REBUILD_MATERIAL_SCAN_MARKS_ON_STARTUP:
         try:
@@ -379,8 +391,7 @@ async def _run_bot_loop(
     else:
         log.info("AI 快速启动就绪；Bot 已可响应，启动后同步将在后台继续运行")
 
-    async def _run_post_startup_sync_tasks() -> None:
-        ai_ok = False
+    async def _build_file_search_index() -> None:
         try:
             log.info("普通 /find 索引：启动后后台构建开始")
             find_stats = await asyncio.to_thread(filesvc.build_find_index)
@@ -391,18 +402,56 @@ async def _run_bot_loop(
         except Exception as e:
             log.warning(f"普通 /find 索引：启动后后台构建失败: {e}")
 
-        try:
-            await aisvc.bootstrap_post_startup_sync()
-            ai_ok = True
-        except Exception as e:
-            log.warning(f"AI 启动后同步失败: {e}")
+    async def _run_material_sync() -> None:
+        if _POST_SYNC_TASK is not None:
+            await asyncio.shield(_POST_SYNC_TASK)
 
-        if ai_ok:
-            log.info("AI 启动后同步已完成")
+        sync_catalog = getattr(aisvc, "sync_material_catalog_batch", None)
+        if not callable(sync_catalog):
+            return
+
+        legacy_started = False
+        catalog_initialized = False
+        while True:
+            # Use the same timestamp for selecting the window and computing the wait.
+            now = datetime.now().astimezone()
+            start, end = material_window(now)
+            if now < start:
+                log.info(f"资料库后台解析已暂停，下次开放：{start:%Y-%m-%d %H:%M}（北京时间）")
+                await asyncio.sleep((start - now).total_seconds())
+                continue
+
+            if not legacy_started:
+                legacy_started = True
+                try:
+                    await aisvc.bootstrap_post_startup_sync(scheduled=True)
+                except Exception as e:
+                    log.warning(f"AI 启动后同步失败: {e}")
+                else:
+                    log.info("AI 启动后同步已完成")
+                await _build_file_search_index()
+                continue
+
+            try:
+                stats = await sync_catalog()
+                if stats.get("processed"):
+                    log.info(
+                        f"资料目录：本批处理 {stats['processed']} 份，提取标签 {stats['classified']} 份，"
+                        f"无正文 {stats['no_text']} 份，待重试异常 {stats['failures']} 份"
+                    )
+                if catalog_initialized and stats.get("layout_changed"):
+                    await _build_file_search_index()
+                if stats:
+                    catalog_initialized = True
+            except Exception as e:
+                log.warning(f"资料目录同步失败：{type(e).__name__}")
+            await asyncio.sleep(max(0, min(5 * 60, (end - datetime.now().astimezone()).total_seconds())))
 
     try:
-        _POST_SYNC_TASK = asyncio.create_task(_run_post_startup_sync_tasks())
+        _POST_SYNC_TASK = asyncio.create_task(_build_file_search_index())
         _POST_SYNC_TASK.add_done_callback(_log_post_sync_task_result)
+        _MATERIAL_SYNC_TASK = asyncio.create_task(_run_material_sync())
+        _MATERIAL_SYNC_TASK.add_done_callback(_log_post_sync_task_result)
     except Exception as e:
         log.warning(f"启动后后台同步任务调度失败: {e}")
 
@@ -411,6 +460,8 @@ async def _run_bot_loop(
     pending_handin = PendingHandin(state, handin, recovery_store, _STATE_TTL_PENDING_HANDIN_SECONDS) if recovery_store is not None else None
     recovery_groups = [group for group in configured_ids(QQ_RECOVERY_GROUP_IDS) if group != label_group_id]
     recovery_peers = configured_ids(QQ_RECOVERY_PRIVATE_IDS)
+    if recovery_store is not None:
+        log.info(f"QQ 离线主动补查范围：群聊 {len(recovery_groups)}，私聊 {len(recovery_peers)}")
     bot_id = None
     while True:
         try:
@@ -455,6 +506,7 @@ async def _run_bot_loop(
                 inflight: Set[asyncio.Task] = set()
                 pending_friend_requests: set[int] = set()
                 recovery_task = None
+                pending_recovery_upper = None
 
                 def _sweep_conv_locks(now_ts: float) -> None:
                     nonlocal last_conv_lock_sweep
@@ -502,7 +554,7 @@ async def _run_bot_loop(
                                                               status="pending" if replay == "confirm" else "started")
                         except Exception as exc:
                             log.warning(f"QQ 消息处理记录写入失败: {type(exc).__name__}")
-                            return False
+                            return None
 
                     kick_command = parse_kick_command(data, text, ctx) if not replay else None
                     if kick_command is not None:
@@ -567,8 +619,11 @@ async def _run_bot_loop(
                             conv_lock_last_used[key] = time.time()
                             save_handin = None
                             try:
-                                if not await claim_delivery():
-                                    return
+                                claimed = await claim_delivery()
+                                if claimed is None:
+                                    return False
+                                if not claimed:
+                                    return True
                                 if moderation_service is not None and not replay:
                                     try:
                                         await moderation_service.observe_event(ctx, data)
@@ -617,36 +672,62 @@ async def _run_bot_loop(
                                     except Exception as exc:
                                         log.warning(f"交件进度落盘失败: {type(exc).__name__}")
                                 conv_lock_last_used[key] = time.time()
+                    return True
 
                 async def _route_recovered(data, upper):
                     if bot_id and positive_id(data.get("self_id")) != bot_id:
-                        return
+                        return False
+                    stamp = positive_id(data.get("time"))
+                    if not stamp or stamp >= upper:
+                        return True
                     text = get_text(data)
-                    if not mark_replay(data, upper, text):
-                        return
-                    await history_service.observe_context(data)
+                    if not mark_replay(data, upper, text) or not data.get("_qq_replayed"):
+                        return True
+                    try:
+                        await history_service.observe_context(data)
+                    except Exception as exc:
+                        log.warning(f"QQ 补查上下文落盘失败: {type(exc).__name__}")
                     ctx = build_ctx(data, perm=perm)
-                    if ctx:
-                        ctx._ai_chat_context_aisvc = aisvc
-                        ctx._qq_recovery_store = recovery_store
-                        await _handle_one_event(ctx, data, text)
+                    if ctx is None:
+                        return True
+                    ctx._ai_chat_context_aisvc = aisvc
+                    ctx._qq_recovery_store = recovery_store
+                    return await _handle_one_event(ctx, data, text)
 
                 async def _recover_offline():
-                    # Let the WS replay arrive first. Both sources still share the same claim.
+                    nonlocal pending_recovery_upper
+                    # Give WS replay priority without including messages sent after reconnect.
                     await asyncio.sleep(2)
-                    for _ in range(3):
-                        try:
-                            if await recover_scopes(api, history_service, recovery_groups, recovery_peers, _route_recovered, log):
-                                return
-                        except Exception as exc:
-                            log.warning(f"QQ 离线补查未完成: {type(exc).__name__}")
-                        await asyncio.sleep(30)
+                    while pending_recovery_upper is not None:
+                        upper, pending_recovery_upper = pending_recovery_upper, None
+                        failures = 0
+                        while pending_recovery_upper is None:
+                            try:
+                                result = await recover_scopes(
+                                    api, history_service, recovery_groups, recovery_peers,
+                                    _route_recovered, log, upper=upper,
+                                )
+                                if result:
+                                    break
+                                if getattr(result, "continuing", False):
+                                    failures = 0
+                                    continue
+                            except Exception as exc:
+                                log.warning(f"QQ 离线补查未完成: {type(exc).__name__}")
+                            failures += 1
+                            if failures >= 3:
+                                log.warning("QQ 离线补查三次未能推进，保留检查点")
+                                break
+                            if pending_recovery_upper is None:
+                                await asyncio.sleep(30)
 
                 def _schedule_recovery():
-                    nonlocal recovery_task
-                    if recovery_store is not None and (recovery_groups or recovery_peers):
-                        if recovery_task is None or recovery_task.done():
-                            recovery_task = asyncio.create_task(_recover_offline())
+                    nonlocal recovery_task, pending_recovery_upper
+                    if recovery_store is None or not (recovery_groups or recovery_peers):
+                        return
+                    pending_recovery_upper = max(pending_recovery_upper or 0, connected_at)
+                    if recovery_task is None or recovery_task.done():
+                        recovery_task = asyncio.create_task(_recover_offline())
 
                 log.info("已连接至服务器")
                 if moderation_service is not None:
@@ -655,12 +736,20 @@ async def _run_bot_loop(
                     except Exception as e:
                         log.warning(f"反广告审核服务未能绑定当前连接: {type(e).__name__}")
                 cleanup_task = asyncio.create_task(logsvc.cleanup_loop())
+                upload_cleanup_task = asyncio.create_task(
+                    cleanup_upload_staging_loop(log, core_config.UPLOAD_GROUP_HOST_DIR, core_config.UPLOAD_PRIVATE_HOST_DIR)
+                )
                 scheduler_task = asyncio.create_task(handin.scheduler_loop(api))
                 calendar_task = asyncio.create_task(calendar_service.scheduler_loop(api))
                 email_notify_task = asyncio.create_task(email_notify_service.scheduler_loop(api))
                 editorial_tasks = [
                     asyncio.create_task(service.scheduler_loop(api)) for service in editorial_schedulers
                 ]
+                followup_task = None
+                if submission_followup is not None:
+                    followup_task = asyncio.create_task(submission_followup.scheduler_loop(
+                        api, lambda: bot_id if qq_online is not False else None,
+                    ))
                 _schedule_recovery()
 
                 try:
@@ -711,6 +800,12 @@ async def _run_bot_loop(
                                     inflight.add(task)
                                     task.add_done_callback(inflight.discard)
                                 continue
+                            if (submission_followup is not None and group_id == submission_followup.group_id
+                                    and data.get("post_type") == "notice" and data.get("notice_type") == "group_recall"):
+                                try:
+                                    await submission_followup.observe_recall(data)
+                                except Exception as exc:
+                                    log.warning(f"疑似投稿跟进撤回登记失败 ({type(exc).__name__})")
                             context_visible = True
                             if recovery_store is not None:
                                 try:
@@ -768,6 +863,9 @@ async def _run_bot_loop(
                             )
                             continue
                 finally:
+                    if followup_task is not None:
+                        followup_task.cancel()
+                        await asyncio.gather(followup_task, return_exceptions=True)
                     if recovery_task is not None:
                         recovery_task.cancel()
                         await asyncio.gather(recovery_task, return_exceptions=True)
@@ -782,10 +880,11 @@ async def _run_bot_loop(
                         await moderation_service.close()
                     if wechat_drafts is not None:
                         await wechat_drafts.close()
-                    for t in (cleanup_task, scheduler_task, calendar_task, email_notify_task):
+                    for t in (cleanup_task, upload_cleanup_task, scheduler_task, calendar_task, email_notify_task):
                         t.cancel()
                     await asyncio.gather(
                         cleanup_task,
+                        upload_cleanup_task,
                         scheduler_task,
                         calendar_task,
                         email_notify_task,
@@ -820,15 +919,15 @@ async def _cleanup_runtime(logger, search_bridge, aisvc) -> None:
 
     清理过程中的异常只记录，不中断后续清理，也不覆盖原始退出异常。
     """
-    task = _POST_SYNC_TASK
-    if task is not None and not task.done():
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            logger.warning(f"启动后后台同步任务清理异常: {e}")
+    for task in (_MATERIAL_SYNC_TASK, _POST_SYNC_TASK):
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.warning(f"启动后后台同步任务清理异常: {e}")
 
     if search_bridge is not None:
         try:

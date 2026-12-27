@@ -40,22 +40,19 @@ def test_tool_preamble_is_not_a_final_answer(inline, final):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("security_failure", [False, True])
-async def test_search_probe_failure_does_not_erase_completed_security_checks(tmp_path, monkeypatch, security_failure):
+async def test_calendar_search_only_disables_public_chat_on_security_failure(monkeypatch, security_failure):
     svc = AIService(Mock())
-    settings = SimpleNamespace(public=SimpleNamespace(workdir=tmp_path), admin_enabled=False, timeout_seconds=1)
-    async def run(request):
-        if request.purpose == "public_websearch_probe":
-            raise (KimiSecurityViolation if security_failure else KimiTimeoutError)("probe")
-        return SimpleNamespace(protocol_observed=True, tool_names=())
-    svc._kimi_runner = SimpleNamespace(settings=settings, reset_public_security_state=Mock(), run=run)
-    svc._kimi_capability_cache_path = tmp_path / "cache.json"
-    monkeypatch.setattr(svc, "_kimi_capability_fingerprint", AsyncMock(return_value=({"version": "test"}, True)))
-    monkeypatch.setattr("cooper_bot.modules.ai.aisvc.validate_kimi_settings", lambda _: SimpleNamespace(public_profile_valid=True, admin_profile_valid=False, errors=()))
-    report = await svc.probe_kimi_capabilities()
+    failure = KimiSecurityViolation if security_failure else KimiTimeoutError
+    svc._public_runtime_safe = True
+    svc._kimi_runner = SimpleNamespace(
+        settings=SimpleNamespace(timeout_seconds=1),
+        run=AsyncMock(side_effect=failure("calendar")),
+    )
+    monkeypatch.setattr("cooper_bot.modules.ai.aisvc.validate_kimi_settings", lambda _: SimpleNamespace(public_profile_valid=True))
+    with pytest.raises(failure):
+        await svc.calendar_web_query("Find a public date")
     assert svc.chat_ready is (not security_failure)
-    assert report.public_websearch_ready is False
-    assert ("kimi_public_security_probe_failed" in report.errors) is security_failure
-    assert "kimi_websearch_probe_failed" in report.errors
+    assert svc.calendar_web_ready is False
 
 
 @pytest.mark.asyncio

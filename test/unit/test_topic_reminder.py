@@ -379,3 +379,56 @@ async def test_cancelled_send_stays_claimed(reminder):
     api.send_private_msg.side_effect = None
     await service.check_once(api, now)
     assert api.send_private_msg.await_count == 3
+
+
+def test_minister_labels_only_change_display_name():
+    records = [row(creator="魔法小鼠", created="2026-11-07")]
+    _, minister, _ = render_reports(records, datetime(2026, 11, 8, 22, 50, tzinfo=TZ),
+                                    ["甲"], ["魔法小鼠", "当归"],
+                                    minister_labels={"魔法小鼠": "小鼠"})
+    assert "小鼠：1篇" in minister
+    assert "魔法小鼠" not in minister
+
+
+async def test_mentions_fall_back_to_config_when_member_list_unavailable(reminder):
+    service, cfg = reminder
+    cfg.update(admin_only=False, members=["甲", "乙"], member_qq={"甲": 10001, "乙": 10003},
+               review_reminder_qq={"scheduler": 10001, "table_editor": 10002},
+               verify_mentions_in_group=True)
+    service.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    api = api_with()
+    api.get_group_member_list = AsyncMock(return_value=None)
+    api.send_group_msg.return_value = {"status": "ok", "retcode": 0, "data": {"message_id": 2}}
+    first_day = datetime(2026, 11, 16, 22, 50, tzinfo=TZ)
+    service.fetch_records.return_value = [row("base", status="进行中", owner="乙")]
+    await service.check_once(api, first_day)
+    service.fetch_records.return_value = [row("base", status="进行中", owner="乙"),
+                                          row("new", status="已送审待发布", owner="乙")]
+    await service.check_once(api, first_day + timedelta(days=1))
+    first = api.send_group_msg.await_args_list[3].args[1]
+    assert "当月尚未立项成员：[CQ:at,qq=10001]" in first
+    assert "本月尚未完成选题成员：[CQ:at,qq=10001]、[CQ:at,qq=10003]" in first
+    assert "[CQ:at,qq=10001] 请安排发布档期" in first
+    assert "[CQ:at,qq=10002] 请更新表格状态" in first
+
+
+async def test_mentions_use_verified_group_members_when_member_list_available(reminder):
+    service, cfg = reminder
+    cfg.update(admin_only=False, members=["甲", "乙"], member_qq={"甲": 10001, "乙": 10003},
+               review_reminder_qq={"scheduler": 10001, "table_editor": 10002},
+               verify_mentions_in_group=True)
+    service.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    api = api_with()
+    api.get_group_member_list = AsyncMock(
+        return_value={"status": "ok", "retcode": 0, "data": [{"user_id": 10001}, {"user_id": 10002}]})
+    api.send_group_msg.return_value = {"status": "ok", "retcode": 0, "data": {"message_id": 2}}
+    first_day = datetime(2026, 11, 16, 22, 50, tzinfo=TZ)
+    service.fetch_records.return_value = [row("base", status="进行中", owner="乙")]
+    await service.check_once(api, first_day)
+    service.fetch_records.return_value = [row("base", status="进行中", owner="乙"),
+                                          row("new", status="已送审待发布", owner="乙")]
+    await service.check_once(api, first_day + timedelta(days=1))
+    first = api.send_group_msg.await_args_list[3].args[1]
+    assert "本月尚未完成选题成员：[CQ:at,qq=10001]、乙" in first
+    assert "[CQ:at,qq=10003]" not in first
+    assert "[CQ:at,qq=10002] 请更新表格状态" in first

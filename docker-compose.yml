@@ -1,6 +1,6 @@
 services:
   napcat:
-    image: mlikiowa/napcat-docker:latest
+    image: mlikiowa/napcat-docker@sha256:2df4ea921fc2d97a9d7d3115ff53f77a66d9acf2bc020873899562dca7cbb4cc
     container_name: napcat
     restart: always
 

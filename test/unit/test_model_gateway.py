@@ -19,6 +19,7 @@ def _write_api_key(tmp_path: Path, lines: list[str]) -> Path:
 
 
 def test_load_providers_reads_six_lines_in_order(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("cooper_bot.core.config.AI_SEARCH_USE_SEPARATE_PROVIDER", False)
     # 部署环境的 secrets.env 可能已提供 VISION_*，这里清空以验证文件行序回退。
     monkeypatch.setattr("cooper_bot.core.config.VISION_BASE_URL", "")
     monkeypatch.setattr("cooper_bot.core.config.VISION_API_KEY", "")
@@ -52,7 +53,24 @@ def test_load_providers_reads_six_lines_in_order(tmp_path: Path, monkeypatch) ->
     assert providers["search"].api_key == providers["deepseek"].api_key
 
 
+@pytest.mark.parametrize("search_key", ["search-key", ""])
+def test_load_providers_uses_separate_search_credentials(tmp_path: Path, monkeypatch, search_key: str) -> None:
+    monkeypatch.setattr("cooper_bot.core.config.AI_SEARCH_USE_SEPARATE_PROVIDER", True)
+    path = _write_api_key(
+        tmp_path,
+        ["https://chat.example/v1", "chat-key", "", "", "https://search.example/v1/", search_key],
+    )
+
+    gateway = ModelGateway(api_key_path=path)
+    search = gateway.provider("search")
+    assert search.base_url == "https://search.example/v1"
+    assert search.api_key == search_key
+    assert search.ready is bool(search_key)
+    assert gateway.provider("deepseek").api_key == "chat-key"
+
+
 def test_load_providers_with_four_lines_reuses_deepseek_for_vision(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("cooper_bot.core.config.VISION_MODEL", model_gateway.DEFAULT_VISION_MODEL)
     monkeypatch.setattr("cooper_bot.core.config.VISION_BASE_URL", "")
     monkeypatch.setattr("cooper_bot.core.config.VISION_API_KEY", "")
     # 与部署环境解耦：没有凭据的环境里 VISION_ENABLED 默认 False，会掩盖行位断言。
@@ -94,6 +112,7 @@ def test_vision_enabled_flag_follows_config(tmp_path: Path, monkeypatch) -> None
 
 
 def test_model_names_come_from_config(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("cooper_bot.core.config.AI_SEARCH_USE_SEPARATE_PROVIDER", False)
     path = _write_api_key(tmp_path, ["https://ds.example", "k", "https://e.example", "e"])
     monkeypatch.setattr("cooper_bot.core.config.AI_CHAT_MODEL", "chat-model-x")
     monkeypatch.setattr("cooper_bot.core.config.AI_EMBED_MODEL", "embed-model-z")
@@ -168,6 +187,27 @@ def test_chat_builds_expected_payload(monkeypatch) -> None:
         "thinking": {"type": "disabled"},
         "response_format": {"type": "json_object"},
     }
+
+
+def test_chat_supports_per_request_kimi_model_without_changing_default(monkeypatch) -> None:
+    calls = []
+
+    def capture(_url, payload, _api_key, timeout):
+        calls.append(payload)
+        return {"choices": [{"message": {"content": "{}"}}]}
+
+    monkeypatch.setattr(model_gateway, "http_post_json", capture)
+    gateway = _gateway_with_deepseek()
+    messages = [{"role": "user", "content": "Reply in JSON"}]
+
+    assert gateway.chat(messages, model="kimi-k3.1-pro", json_mode=True) == "{}"
+    gateway.chat(messages)
+
+    assert calls[0]["model"] == "kimi-k3.1-pro"
+    assert calls[0]["enable_thinking"] is False
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    assert calls[1]["model"] == "chat-model"
+    assert calls[1]["thinking"] == {"type": "disabled"}
 
 
 def test_chat_enables_thinking_and_reasoning_effort(monkeypatch) -> None:
@@ -462,6 +502,18 @@ async def test_vision_describe_uses_injected_client_and_model() -> None:
     content = client.chat.completions.calls[0]["messages"][0]["content"]
     assert content[0] == {"type": "text", "text": "系统提示"}
     assert content[1]["image_url"]["url"] == "data:image/png;base64,AAA"
+
+
+async def test_vision_describe_supports_per_request_kimi_model_without_changing_default() -> None:
+    gateway = _vision_gateway()
+    client = _FakeVisionClient()
+    await gateway.vision_describe("u", system_prompt="p", model="kimi-k3.1-pro", client=client)
+    await gateway.vision_describe("u", system_prompt="p", client=client)
+
+    kimi_call, default_call = client.chat.completions.calls
+    assert kimi_call["model"] == "kimi-k3.1-pro"
+    assert kimi_call["extra_body"] == {"enable_thinking": False}
+    assert default_call["model"] == "qwen3.5-flash"
 
 
 async def test_vision_describe_reuses_deepseek_client_credentials_and_disables_thinking(monkeypatch) -> None:

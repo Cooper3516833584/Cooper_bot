@@ -13,10 +13,18 @@ from cooper_bot.core.config import CHAT_CONTEXT_RETENTION_SECONDS
 
 
 @dataclass(frozen=True)
+class HistoryCursor:
+    message_id: str | int
+    stamp: int
+    seq: int
+
+
+@dataclass(frozen=True)
 class HistoryResult:
     complete: bool
     messages: tuple = ()
     floor: int | None = None
+    continuation: HistoryCursor | None = None
 
 
 class MessageHistoryService:
@@ -172,7 +180,7 @@ class MessageHistoryService:
             if peer and peer != (target if uid == bot_id else bot_id):
                 return None
         evt = dict(raw, post_type="message_sent" if bot_id and uid == bot_id else "message",
-                   message_type=scene, user_id=uid, time=stamp)
+                   message_type=scene, user_id=uid, time=stamp, sender=sender)
         if bot_id:
             evt["self_id"] = bot_id
         if scene == "private" and uid == bot_id:
@@ -181,16 +189,18 @@ class MessageHistoryService:
         return evt
 
     async def fetch(self, api, *, scene, target_id, lower, upper, on_page=None,
-                    limit=None, bot_id=None, max_pages=2000):
+                    limit=None, bot_id=None, max_pages=2000, allow_partial_pages=False, resume=None):
         target = positive_id(target_id)
         if scene not in ("group", "private") or not target or lower >= upper:
             return HistoryResult(False)
         key = (scene, target)
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
-            cursor = None
-            seen = set()
+            cursor = resume.message_id if resume is not None else None
+            seen = {str(cursor)} if cursor is not None else set()
             collected = []
+            incomplete = False
+            position = None
             for _ in range(max_pages):
                 params = {"group_id" if scene == "group" else "user_id": target,
                           "count": min(100, limit) if limit else 100, "reverseOrder": True}
@@ -206,10 +216,15 @@ class MessageHistoryService:
                 if not isinstance(raw, list):
                     return HistoryResult(False, tuple(collected))
                 if not raw:
-                    return HistoryResult(True, tuple(collected))
+                    return HistoryResult(not incomplete, tuple(collected))
                 page = [self._event(row, scene, target, bot_id) for row in raw]
                 if any(row is None for row in page):
-                    return HistoryResult(False, tuple(collected))
+                    if not allow_partial_pages:
+                        return HistoryResult(False, tuple(collected))
+                    incomplete = True
+                    page = [row for row in page if row is not None]
+                    if not page:
+                        return HistoryResult(False, tuple(collected))
                 selected = [row for row in page if lower <= row["time"] < upper]
                 if on_page is not None:
                     await on_page(selected)
@@ -218,17 +233,18 @@ class MessageHistoryService:
                     collected = sorted(by_id.values(), key=lambda row: row["time"])[-limit:]
                 oldest = min(page, key=lambda row: row["time"])
                 if oldest["time"] < lower:
-                    return HistoryResult(True, tuple(collected))
+                    return HistoryResult(not incomplete, tuple(collected))
                 if len(page) == 1 and cursor is not None and str(page[0]["message_id"]) == str(cursor):
-                    return HistoryResult(True, tuple(collected), page[0]["time"])
+                    return HistoryResult(not incomplete, tuple(collected), page[0]["time"])
                 next_cursor = oldest["message_id"]
                 if str(next_cursor) in seen:
                     return HistoryResult(False, tuple(collected))
                 seen.add(str(next_cursor))
                 cursor = next_cursor
+                position = HistoryCursor(cursor, oldest["time"], positive_id(oldest.get("message_seq")) or 0)
                 if limit and len(collected) >= limit:
                     return HistoryResult(False, tuple(collected))
-        return HistoryResult(False, tuple(collected))
+        return HistoryResult(False, tuple(collected), continuation=position if not incomplete else None)
 
     async def context(self, api, evt, *, max_messages, ttl_seconds, actor_id=None):
         scene = evt.get("message_type")

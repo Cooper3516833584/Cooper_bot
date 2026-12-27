@@ -7,6 +7,6 @@
 | L3 isolated real Kimi/provider probe | BLOCKED_EXTERNAL | requires deployment homes, provider authorization, and a non-secret probe |
 | L4 real QQ/model/search/computer observation | BLOCKED_EXTERNAL | requires an authorized deployment window and test account/group |
 
-The administrator computer route is fail-closed until the deployment-only `probe_computer_capability()` observes Bash. Calendar web data is fail-closed until an individual query observes WebSearch.
+The administrator computer route requires the configured administrator profile and the existing QQ access checks. Calendar web data requires an observed WebSearch call for each query. The [optional live pytest](../11_KIMI_PRODUCTION_HARDENING_NO_VERSION_PIN.md#optional-live-pytest) checks administrator Bash.
 
 Full unit result: 166 passed, 1 pre-existing failure in `test_vision_skill.py` (`max_tokens` expected 800, implementation returns 1600). Smoke: 4 passed.

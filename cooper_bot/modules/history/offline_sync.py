@@ -4,11 +4,22 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from dataclasses import asdict, dataclass
 
 from cooper_bot.core.router import get_text
-from cooper_bot.modules.ai.message_context import positive_id
+from cooper_bot.modules.ai.message_context import message_id, positive_id
 from cooper_bot.modules.history.event_recovery import replay_mode
+from cooper_bot.modules.history.historysvc import HistoryCursor
 from cooper_bot.modules.history.recovery_store import RECOVERY_WINDOW_SECONDS
+
+
+@dataclass(frozen=True)
+class RecoveryRound:
+    complete: bool
+    continuing: bool = False
+
+    def __bool__(self):
+        return self.complete
 
 
 def configured_ids(value):
@@ -17,7 +28,8 @@ def configured_ids(value):
 
 async def _data(api, action, params):
     response = await api.call(action, params, timeout=8.0)
-    if isinstance(response, dict) and response.get("status") == "ok" and response.get("retcode") == 0:
+    if (isinstance(response, dict) and response.get("status") == "ok"
+            and type(response.get("retcode")) is int and response["retcode"] == 0):
         return response.get("data")
     return None
 
@@ -57,57 +69,126 @@ async def group_files(api, bot, group, lower, upper):
     return rows, not folders
 
 
-async def recover_scopes(api, history, groups, peers, route, log):
+def _history_order(event):
+    return event["time"], positive_id(event.get("message_seq")) or 0
+
+
+async def _route_rows(rows, upper, route, log):
+    complete = True
+    for event in sorted(rows, key=_history_order):
+        try:
+            if await route(event, upper) is False:
+                complete = False
+        except Exception as exc:
+            log.warning(f"QQ 离线事件未分发: {type(exc).__name__}")
+            complete = False
+    return complete
+
+
+async def _recover_messages(api, history, bot, scene, target, upper, route, log):
+    scope = f"{scene}:{target}"
+    coverage = await history.store.coverage(bot, scope)
+    if coverage >= upper:
+        return RecoveryRound(True)
+    lower = max(upper - RECOVERY_WINDOW_SECONDS, coverage - 120)
+    saved = await history.store.read_scan(bot, scope)
+    window_upper, resume = upper, None
+    if saved and max(lower, coverage) < saved[0] <= upper:
+        window_upper, cursor = saved
+        resume = HistoryCursor(**cursor)
+    pending = {}
+    invalid_payload = False
+
+    async def collect(page):
+        nonlocal invalid_payload
+        for row in page:
+            if row.get("post_type") != "message":
+                continue
+            ref = message_id(row.get("message_id"))
+            try:
+                mode = replay_mode(row, get_text(row))
+            except (AttributeError, TypeError, ValueError):
+                invalid_payload = True
+                continue
+            if ref and mode:
+                if scene == "private":
+                    row = dict(row, sub_type="friend")
+                pending.setdefault(ref, row)
+
+    history_ok = False
+    continuation = None
+    try:
+        result = await asyncio.wait_for(
+            history.fetch(api, scene=scene, target_id=target, lower=lower, upper=window_upper, bot_id=bot,
+                          on_page=collect, max_pages=20, allow_partial_pages=True, resume=resume),
+            timeout=20,
+        )
+        history_ok = result.complete and (result.floor is None or result.floor <= lower)
+        continuation = result.continuation
+    except Exception as exc:
+        log.warning(f"QQ 离线历史补查中断: {type(exc).__name__}")
+
+    # Validated earlier pages remain useful even when a later page cannot be read.
+    routed = await _route_rows(pending.values(), window_upper, route, log)
+    if routed and not invalid_payload:
+        if history_ok:
+            await history.store.cover(bot, scope, window_upper)
+            if pending:
+                log.info(f"QQ 离线历史补查 scene={scene} candidates={len(pending)} complete=True")
+            return RecoveryRound(window_upper == upper, continuing=window_upper < upper)
+        if continuation is not None and (
+            resume is None or continuation.stamp < resume.stamp
+            or (continuation.stamp == resume.stamp and 0 < continuation.seq < resume.seq)
+        ):
+            await history.store.save_scan(bot, scope, window_upper, asdict(continuation))
+            log.info(f"QQ 离线历史续查 scene={scene} candidates={len(pending)}")
+            return RecoveryRound(False, continuing=True)
+    log.info(f"QQ 离线历史补查 scene={scene} candidates={len(pending)} complete=False")
+    return RecoveryRound(False)
+
+
+async def _recover_group_files(api, store, bot, group, upper, route, log):
+    scope = f"files:group:{group}"
+    coverage = await store.coverage(bot, scope)
+    if coverage >= upper:
+        return True
+    lower = max(upper - RECOVERY_WINDOW_SECONDS, coverage - 120)
+    try:
+        rows, files_ok = await asyncio.wait_for(group_files(api, bot, group, lower, upper), timeout=20)
+        routed = await _route_rows(rows, upper, route, log)
+        if files_ok and routed:
+            await store.cover(bot, scope, upper)
+            return True
+    except Exception as exc:
+        log.warning(f"QQ 群文件补查失败: {type(exc).__name__}")
+    return False
+
+
+async def recover_scopes(api, history, groups, peers, route, log, *, upper=None):
+    upper = int(time.time()) if upper is None else upper
     login = await _data(api, "get_login_info", {})
     bot = positive_id(login.get("user_id")) if isinstance(login, dict) else None
     if not bot:
-        return False
-    upper = int(time.time())
+        return RecoveryRound(False)
     complete = True
+    continuing = False
     if peers:
         friends = await _data(api, "get_friend_list", {})
         if isinstance(friends, list):
             friend_ids = {positive_id(row.get("user_id")) for row in friends if isinstance(row, dict)}
+            configured = len(peers)
             peers = [peer for peer in peers if peer in friend_ids]
+            if len(peers) != configured:
+                log.warning(f"QQ 私聊补查跳过非好友会话 count={configured - len(peers)}")
         else:
+            log.warning("QQ 私聊补查暂缓：无法验证好友列表")
             complete, peers = False, []
     for scene, targets in (("group", groups), ("private", peers)):
         for target in targets:
-            scope = f"{scene}:{target}"
-            coverage = await history.store.coverage(bot, scope)
-            lower = max(upper - RECOVERY_WINDOW_SECONDS, coverage - 120)
-            pending = []
-
-            async def collect(page):
-                pending.extend(row for row in page if row.get("post_type") == "message"
-                               and replay_mode(row, get_text(row)))
-
-            try:
-                result = await asyncio.wait_for(
-                    history.fetch(api, scene=scene, target_id=target, lower=lower, upper=upper,
-                                  bot_id=bot, on_page=collect, max_pages=20), timeout=20)
-                history_ok = result.complete and (result.floor is None or result.floor <= lower)
-                if history_ok:
-                    for event in sorted(pending, key=lambda item: item["time"]):
-                        if scene == "private":
-                            event["sub_type"] = "friend"
-                        await route(event, upper)
-                    await history.store.cover(bot, scope, upper)
-                complete = complete and history_ok
-            except (OSError, TimeoutError) as exc:
-                log.warning(f"QQ 离线历史补查失败: {type(exc).__name__}")
-                complete = False
+            history_result = await _recover_messages(api, history, bot, scene, target, upper, route, log)
+            complete = complete and history_result.complete
+            continuing = continuing or history_result.continuing
             if scene == "group":
-                file_scope = f"files:{scope}"
-                lower = max(upper - RECOVERY_WINDOW_SECONDS, await history.store.coverage(bot, file_scope) - 120)
-                try:
-                    rows, files_ok = await asyncio.wait_for(group_files(api, bot, target, lower, upper), timeout=20)
-                    for event in sorted(rows, key=lambda item: item["time"]):
-                        await route(event, upper)
-                    if files_ok:
-                        await history.store.cover(bot, file_scope, upper)
-                    complete = complete and files_ok
-                except (OSError, TimeoutError) as exc:
-                    log.warning(f"QQ 群文件补查失败: {type(exc).__name__}")
-                    complete = False
-    return complete
+                files_ok = await _recover_group_files(api, history.store, bot, target, upper, route, log)
+                complete = complete and files_ok
+    return RecoveryRound(complete, continuing)

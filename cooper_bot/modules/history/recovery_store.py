@@ -51,6 +51,12 @@ class RecoveryStore:
                 )
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS recovery_actions_expiry ON recovery_actions(stamp)")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS recovery_scans (
+                    bot TEXT, scope TEXT, cutoff INTEGER NOT NULL, cursor TEXT NOT NULL,
+                    PRIMARY KEY (bot, scope)
+                )
+            """)
             now = time.time()
             if self._context_start is None:
                 conn.execute("INSERT OR IGNORE INTO recovery_meta VALUES ('context_start', ?)", (int(now),))
@@ -63,6 +69,7 @@ class RecoveryStore:
                 conn.execute("DELETE FROM context WHERE stamp < ?", (now - CHAT_CONTEXT_RETENTION_SECONDS,))
                 conn.execute("DELETE FROM pending_handin WHERE updated < ?", (now - RECOVERY_WINDOW_SECONDS,))
                 conn.execute("DELETE FROM recovery_actions WHERE stamp < ?", (now - RECOVERY_WINDOW_SECONDS,))
+                conn.execute("DELETE FROM recovery_scans WHERE cutoff < ?", (now - RECOVERY_WINDOW_SECONDS,))
             result = operation(conn, *args)
         self._context_start = start
         if cleanup_due:
@@ -226,8 +233,26 @@ class RecoveryStore:
             "SELECT value FROM recovery_meta WHERE key IN (?, 'action_start') ORDER BY value DESC LIMIT 1", (key,)
         ).fetchone()[0]
 
-    async def cover(self, bot, scope, stamp):
+    async def read_scan(self, bot, scope):
+        def read(conn):
+            row = conn.execute(
+                "SELECT cutoff,cursor FROM recovery_scans WHERE bot=? AND scope=?", (str(bot), scope)
+            ).fetchone()
+            return (row[0], json.loads(row[1])) if row else None
+        return await self._run(read)
+
+    async def save_scan(self, bot, scope, cutoff, cursor):
         await self._run(lambda conn: conn.execute(
-            "INSERT INTO recovery_meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)",
-            (f"coverage:{bot}:{scope}", stamp),
+            "INSERT INTO recovery_scans VALUES (?,?,?,?) "
+            "ON CONFLICT(bot,scope) DO UPDATE SET cutoff=excluded.cutoff,cursor=excluded.cursor",
+            (str(bot), scope, cutoff, json.dumps(cursor)),
         ).close())
+
+    async def cover(self, bot, scope, stamp):
+        def complete(conn):
+            conn.execute(
+                "INSERT INTO recovery_meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)",
+                (f"coverage:{bot}:{scope}", stamp),
+            )
+            conn.execute("DELETE FROM recovery_scans WHERE bot=? AND scope=? AND cutoff<=?", (str(bot), scope, stamp))
+        await self._run(complete)

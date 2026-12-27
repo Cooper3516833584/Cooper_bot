@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from cooper_bot.modules.calendar.manuscript_review import ManuscriptReviewService
+from cooper_bot.modules.calendar.manuscript_review import ManuscriptReviewService, Material, _render
 from cooper_bot.modules.vision import vision_skill
 
 
@@ -31,10 +31,21 @@ class Gateway:
         self.result = result
         self.classify = classify
         self.inputs = []
+        self.models = []
+        self.options = []
+        self.verifications = []
+        self.checked = None
 
-    def chat(self, messages, **_):
+    def chat(self, messages, *, model, **kwargs):
+        payload = json.loads(messages[1]["content"])
+        if "candidate_review" in payload:
+            self.verifications.append((model, kwargs, payload))
+            verified = payload["candidate_review"] if self.checked is None else self.checked
+            return json.dumps(verified, ensure_ascii=False)
+        self.models.append(model)
+        self.options.append(kwargs)
         purpose = messages[0]["content"]
-        self.inputs.append(json.loads(messages[1]["content"]))
+        self.inputs.append(payload)
         result = {"decision": self.classify} if purpose.startswith("你判断") else self.result
         return json.dumps(result, ensure_ascii=False)
 
@@ -78,12 +89,155 @@ async def test_direct_fixed_window_preserves_text_and_groups_only_same_author(ta
     ]
     assert gateway.inputs[1]["images"] == {"3.1": "左上方有无关状态栏"}
     vision.inspect_image_json.assert_awaited_once()
+    assert gateway.models == ["deepseek-v4.1-flash-1214"] * 2
+    assert [(call["thinking"], call["reasoning_effort"], call["max_tokens"]) for call in gateway.options] == [
+        (False, None, 80), (True, "high", 8192),
+    ]
+    assert vision.inspect_image_json.await_args.kwargs["model"] == "deepseek-v4.1-flash-1214"
     api.send_group_msg.assert_awaited_once()
     group, message = api.send_group_msg.await_args.args
     assert group == 90
     assert message == [
         segment("reply", id="10"), segment("text", text="未发现明确格式问题。"),
     ]
+
+
+@pytest.mark.parametrize("keep_invalid", [False, True])
+async def test_review_retries_invalid_required_schema_once(keep_invalid):
+    gateway = Gateway({"drafts": [{}]})
+    service, api, _ = setup(gateway)
+    warnings = []
+    service.log.warning = warnings.append
+    original_chat = gateway.chat
+
+    def chat(messages, **kwargs):
+        response = original_chat(messages, **kwargs)
+        if len(gateway.inputs) == 3 and not keep_invalid:
+            return json.dumps({"drafts": [{"issues": []}]})
+        return response
+
+    gateway.chat = chat
+    service.observe_event(api, event(10, segment("text", text="#晚安华中大# 晚风吹过。")))
+    await finish(service)
+
+    assert len(gateway.inputs) == 3
+    assert gateway.options[1] == gateway.options[2]
+    assert gateway.options[2]["reasoning_effort"] == "high"
+    assert warnings[0] == "媒体审稿模型返回结构不符，重试一次（稿件项缺少有效的 issues 数组）"
+    expected = "稿件格式检查暂未完成，请稍后重新发送。" if keep_invalid else "未发现明确格式问题。"
+    assert api.send_group_msg.await_args.args[1][-1] == segment("text", text=expected)
+    if keep_invalid:
+        assert warnings[1] == "媒体审稿未完成 (稿件项缺少有效的 issues 数组)"
+    else:
+        assert len(warnings) == 1
+
+
+async def test_review_accepts_missing_optional_suggestions_without_retrying():
+    gateway = Gateway({"drafts": [{"issues": []}]})
+    service, api, _ = setup(gateway)
+    service.observe_event(api, event(10, segment("text", text="#晚安华中大# 晚风吹过。")))
+    await finish(service)
+
+    assert len(gateway.inputs) == 2
+    assert api.send_group_msg.await_args.args[1][-1] == segment("text", text="未发现明确格式问题。")
+
+
+def test_review_preserves_long_quoted_evidence_and_feedback():
+    quote = "据活动主办方发布的消息，" + "相关安排以场地现场发布的通知为准。" * 12
+    material = Material()
+    material.add([segment("text", text=quote)], "direct")
+    problem = "来源未在署名中列明。" * 20
+    fix = "请核对并补充具体发布方。" * 20
+    suggestion = "建议复核消息中的安排与署名是否对应。" * 15
+    result = {
+        "drafts": [{
+            "issues": [{
+                "location": "1", "kind": "source_missing", "quote": quote,
+                "problem": problem, "fix": fix, "source_ref": "1", "source_quote": quote,
+            }],
+            "suggestions": [{"location": "1", "text": suggestion}],
+        }],
+    }
+
+    reply, passed = _render(result, material, {}, {}, can_check_media=True)
+
+    assert not passed
+    assert all(text in reply for text in (quote, problem, fix, suggestion))
+
+    result["drafts"][0]["issues"][0]["source_quote"] += "原稿没有这句。"
+    reply, passed = _render(result, material, {}, {}, can_check_media=True)
+    assert not passed
+    assert "当前结果缺少可定位的依据，请人工复核。" in reply
+
+
+def test_render_recovers_unique_verbatim_quote_and_keeps_valid_byline_feedback():
+    text = "#快讯# 正文。\n（今日编辑菠萝综合湖北文旅）"
+    material = Material()
+    material.add([segment("text", text=text)], "forward")
+    material.add([segment("text", text="编辑备注")], "forward")
+    issue = {
+        "kind": "text", "location": "2", "quote": "今日编辑菠萝综合湖北文旅",
+        "problem": "署名误用了今日编辑，缺少冒号，且标准快讯应写喻家山下编辑综合来源",
+        "fix": "把今日编辑改为喻家山下编辑",
+    }
+    reply, passed = _render([{"issues": [issue]}], material, {}, {}, can_check_media=True)
+
+    assert "今日编辑菠萝综合湖北文旅" in reply
+    assert "把今日编辑改为喻家山下编辑" in reply
+    assert not passed
+    material.add([segment("text", text=issue["quote"])], "forward")
+    reply, _ = _render({"issues": [issue]}, material, {}, {}, can_check_media=True)
+    assert "缺少可定位的依据" in reply
+
+
+def test_render_requires_scope_evidence_before_reporting_missing_images():
+    text = "#快讯# 正文。"
+    material = Material()
+    material.add([segment("text", text=text)], "forward")
+    issue = {"kind": "image_missing", "location": "1", "quote": "", "problem": "缺少配图", "fix": "补充配图"}
+
+    reply, _ = _render(review_response(issue), material, {}, {}, can_check_media=True)
+    assert "缺少可定位的依据" in reply
+
+    scope = "编辑已确认这次提交了全部附件，稿件没有配图或视频。"
+    material.add([segment("text", text=scope)], "forward")
+    issue.update(scope_ref="2", scope_quote=scope)
+    reply, _ = _render(review_response(issue), material, {}, {}, can_check_media=True)
+    assert "补充配图" in reply
+
+
+async def test_review_does_not_publish_new_or_duplicate_verification_claims():
+    initial = {
+        "kind": "text", "location": "1", "quote": "测试正文", "problem": "需核对用词", "fix": "核对原文",
+    }
+    gateway = Gateway(review_response(initial))
+    gateway.checked = review_response(
+        dict(initial, candidate_id=1),
+        dict(initial, candidate_id=1, problem="复核重复意见"),
+        dict(initial, candidate_id=2, problem="复核新增意见"),
+    )
+    service, api, _ = setup(gateway)
+    service.observe_event(api, event(10, segment("text", text="#快讯# 测试正文。")))
+    await finish(service)
+
+    reply = api.send_group_msg.await_args.args[1][-1]["data"]["text"]
+    assert "需核对用词" in reply
+    assert "复核重复意见" not in reply and "复核新增意见" not in reply
+
+
+async def test_review_preserves_initial_evidenced_feedback_when_verification_fails():
+    issue = {"kind": "text", "location": "1", "quote": "测试正文", "problem": "需核对用词", "fix": "请编辑核对原文"}
+    gateway = Gateway(review_response(issue))
+    gateway.checked = {"drafts": [{}]}
+    service, api, _ = setup(gateway, notify_users=(101,))
+    service.observe_event(api, event(10, segment("text", text="#快讯# 测试正文。")))
+    await finish(service)
+
+    assert len(gateway.verifications) == 1
+    api.send_group_msg.assert_awaited_once()
+    reply = api.send_group_msg.await_args.args[1][-1]["data"]["text"]
+    assert "模型复核未完成，以下为初审结果" in reply
+    assert "需核对用词" in reply
 
 
 async def test_image_before_trigger_and_consecutive_drafts_stay_separate():
@@ -329,7 +483,7 @@ async def test_interrupted_review_clears_processing_reaction():
     api.send_group_msg.assert_not_awaited()
 
 
-async def test_review_uses_physical_lines_and_rejects_unsupported_layout_and_source():
+async def test_model_rechecks_physical_lines_and_program_checks_source_evidence():
     gateway = Gateway(review_response(
         {"location": "1", "quote": "【标题】", "kind": "title_linebreak", "problem": "标题后缺少换行", "fix": "换行"},
         {"location": "1", "quote": "【标题】", "kind": "text", "problem": "标题与正文需要空行", "fix": "补空行"},
@@ -337,6 +491,10 @@ async def test_review_uses_physical_lines_and_rejects_unsupported_layout_and_sou
          "source_ref": "1", "source_quote": "活动开始"},
         {"location": "1", "quote": "12.14", "kind": "text", "problem": "日期写法错误", "fix": "写成12月14日"},
     ))
+    checked = gateway.result["drafts"][0]["issues"][2:]
+    checked[0] = dict(checked[0], candidate_id=3, source_quote="不存在的引语")
+    checked[1] = dict(checked[1], candidate_id=4)
+    gateway.checked = review_response(*checked)
     service, api, _ = setup(gateway)
     body = "#快讯# 【标题】\n\n12.14，活动开始。\n（喻家山下编辑甲）"
     service.observe_event(api, event(25, segment("text", text=body)))
@@ -344,9 +502,40 @@ async def test_review_uses_physical_lines_and_rejects_unsupported_layout_and_sou
     reviewed = gateway.inputs[1]["parts"][0]
     assert reviewed["title_gap"] == "blank_line"
     assert reviewed["lines"] == body.split("\n")
+    model, options, verification = gateway.verifications[0]
+    assert model == "deepseek-v4.1-flash-1214" and options["reasoning_effort"] == "high"
+    assert verification["parts"] == gateway.inputs[1]["parts"]
+    original_issues = gateway.result["drafts"][0]["issues"]
+    candidates = verification["candidate_review"]["drafts"][0]["issues"]
+    assert [{key: value for key, value in item.items() if key != "nearby_lines"} for item in candidates] == [
+        dict(issue, candidate_id=index) for index, issue in enumerate(original_issues, 1)
+    ]
+    assert candidates[0]["nearby_lines"] == {
+        "location": "1", "first_line": 1, "quote_first_line": 1, "quote_last_line": 1,
+        "lines": body.split("\n")[:3], "blank_line_numbers": [2],
+    }
     reply = api.send_group_msg.await_args.args[1][-1]["data"]["text"]
     assert "12月14日" in reply
     assert "换行" not in reply and "空行" not in reply and "来源" not in reply
+
+
+async def test_model_receives_exact_blank_line_before_editorial_credits():
+    byline = "文字：喻家山下编辑甲"
+    gateway = Gateway(review_response({
+        "location": "1", "quote": byline, "kind": "text", "problem": "署名前缺少空行", "fix": "补空行",
+    }))
+    gateway.checked = review_response()
+    service, api, _ = setup(gateway)
+    body = "#醒山# 【标题】\r\n\r\n第一段。\r\n\r\n最后一段。\r\n　\r\n" + byline + "\r\n审改：乙\r\n特邀审稿读者：丙"
+    service.observe_event(api, event(128, segment("text", text=body)))
+    await finish(service)
+
+    candidate, = gateway.verifications[0][2]["candidate_review"]["drafts"][0]["issues"]
+    assert candidate["nearby_lines"] == {
+        "location": "1", "first_line": 5, "quote_first_line": 7, "quote_last_line": 7,
+        "lines": ["最后一段。", "　", byline, "审改：乙", "特邀审稿读者：丙"], "blank_line_numbers": [6],
+    }
+    assert "未发现明确格式问题" in api.send_group_msg.await_args.args[1][-1]["data"]["text"]
 
 
 @pytest.mark.parametrize("header", ["#山下评# 【标题】", "#山下评#\r\n【标题】"])
@@ -438,7 +627,6 @@ async def test_client_keeps_manuscript_context_and_replies_in_their_enabled_grou
     second, _, _ = setup(second_gateway, group_id=91)
     reviews = {90: first, 91: second}
     aisvc = SimpleNamespace(
-        load_kimi_capability_cache=AsyncMock(return_value=SimpleNamespace(public_forbidden_tools_blocked=True)),
         bootstrap_sync=AsyncMock(),
         bootstrap_post_startup_sync=AsyncMock(),
     )

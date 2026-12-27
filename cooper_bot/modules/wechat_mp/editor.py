@@ -8,6 +8,7 @@ import json
 import re
 
 from .content import Block, SourceArticle, TextBlock
+from .draft_content import is_credit
 
 
 TITLE_PREFIX = "快讯 | "
@@ -257,6 +258,10 @@ class ArticleEditor:
         )
 
     def edit(self, article: SourceArticle) -> EditedArticle:
+        if not article.quick_news:
+            body = "\n".join(line for line in article.plain_text.splitlines() if not is_credit(line))
+            return EditedArticle(article.title, article.blocks, _safe_digest(body) or _safe_digest(article.title),
+                                 "green", False)
         body, editors, source = article, (), ""
         fallback_warning = "自动润色未通过保守校验，已保留原文"
         for _ in range(2):

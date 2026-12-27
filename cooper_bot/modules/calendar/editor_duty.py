@@ -19,17 +19,24 @@ from cooper_bot.modules.calendar.group_speech import GROUP_ID as LEGACY_MEDIA_GR
 _TZ = ZoneInfo(TIMEZONE)
 _SLOTS = {"morning": (9, 0, "早安"), "evening": (22, 55, "晚安")}
 _REMINDER_WINDOW = timedelta(minutes=30)
-_CARD = re.compile(r"(?:周|星期)\s*([一二三四五六日天])\s*([SD]+)(?![A-Za-z])", re.I)
+_WEEKDAY = re.compile(r"(?:周|星期)\s*([一二三四五六日天])")
+_PARITY = re.compile(r"(?<![A-Za-z])[SD]+(?![A-Za-z])", re.I)
 _GREETING_TITLE = re.compile(r"^\s*#(早安华中大|午安华中大|晚安华中大)#")
 
 
+def _duty_markers(card: str) -> tuple[set[str], set[str]]:
+    # 周几与 S/D 允许分开出现，只要同时出现在名片里即可。
+    weekdays = {"日" if char == "天" else char for char in _WEEKDAY.findall(card)}
+    parities = {char.upper() for token in _PARITY.findall(card) for char in token}
+    return weekdays, parities
+
+
 def editor_on_duty(card: str, day: date, odd_monday: date) -> bool:
-    match = _CARD.search(card)
-    if not match:
+    weekdays, parities = _duty_markers(card)
+    if not weekdays or not parities:
         return False
-    weekday = "日" if match[1] == "天" else match[1]
     parity = "D" if ((day - odd_monday).days // 7) % 2 == 0 else "S"
-    return weekday == "一二三四五六日"[day.weekday()] and parity in match[2].upper()
+    return "一二三四五六日"[day.weekday()] in weekdays and parity in parities
 
 
 def _text(message) -> str:
@@ -77,6 +84,7 @@ class EditorDutyService:
         self._lock = asyncio.Lock()
         self._forwards = {}
         self._check_retries = {}
+        self._announcement_retry_after = 0.0
         self._recovery_generation = 0
         self.submission_delivery = cfg.get("submission_delivery", "admin")
 
@@ -331,16 +339,69 @@ class EditorDutyService:
             return {substitute} if substitute in member_cards else set()
         configured_cards = cfg.get("editor_schedule_cards")
         roster_cards = {self._positive_id(uid): card for uid, card in configured_cards.items()
-                        if isinstance(card, str) and _CARD.search(card)} if isinstance(configured_cards, dict) else {}
+                        if isinstance(card, str) and all(_duty_markers(card))} if isinstance(configured_cards, dict) else {}
         if self.roster_group_id != self.group_id:
             roster = _data(await api.get_group_member_list(self.roster_group_id))
             if not isinstance(roster, list):
                 return None
             roster_cards.update((self._positive_id(member.get("user_id")), card) for member in roster
-                                if isinstance(member, dict) and _CARD.search(card := str(member.get("card") or "")))
+                                if isinstance(member, dict) and all(_duty_markers(card := str(member.get("card") or ""))))
         odd_monday = date.fromisoformat(cfg["odd_week_monday"])
         return {uid for uid, card in member_cards.items()
-                if editor_on_duty(card if _CARD.search(card) else roster_cards.get(uid, card), day, odd_monday)}
+                if editor_on_duty(card if all(_duty_markers(card)) else roster_cards.get(uid, card), day, odd_monday)}
+
+    def _weekly_editor(self, platform, day):
+        path = self.config_path.with_name(f"{platform}_duty_roster.json")
+        roster = json.loads(path.read_text(encoding="utf-8-sig"))
+        anchor = date.fromisoformat(roster["anchor_monday"])
+        rotation = roster["rotation"]
+        start = [editor["name"] for editor in rotation].index(roster["anchor_editor"])
+        ids = [self._positive_id(editor["qq"]) for editor in rotation]
+        if anchor.weekday() != 0 or 0 in ids or len(set(ids)) != len(ids):
+            raise ValueError("invalid weekly editor roster")
+        weeks = (day - anchor).days // 7
+        return ids[(start + weeks) % len(ids)]
+
+    async def announce_today(self, api, now):
+        now = now.astimezone(_TZ)
+        scheduled = now.replace(hour=8, minute=0, second=0, microsecond=0)
+        if not scheduled <= now < scheduled + _REMINDER_WINDOW:
+            return
+        cfg = self._config()
+        if (not cfg.get("enabled", False) or cfg.get("daily_editor_announcement") is not True
+                or not self.group_id or self.group_id != self._positive_id(cfg.get("group_id"))):
+            return
+        async with self._lock:
+            day = now.date()
+            entry = self._state["days"].get(day.isoformat(), {})
+            if entry.get("daily_announcement") or now.timestamp() < self._announcement_retry_after:
+                return
+            self._announcement_retry_after = now.timestamp() + 60
+            try:
+                xiaohongshu = self._weekly_editor("xiaohongshu", day)
+                wechat = self._weekly_editor("wechat", day)
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                self.log.warning(f"早八编辑提醒名单读取失败：{type(exc).__name__}")
+                return
+            qq = await self.editors_on_duty(api, day, slot="morning", cfg=cfg)
+            if qq is None:
+                return
+            qq_mentions = " ".join(f"[CQ:at,qq={uid}]" for uid in sorted(qq))
+            message = "\n".join((
+                f"今日QQ编辑{qq_mentions or '：暂无排班'}",
+                f"今日小红书编辑[CQ:at,qq={xiaohongshu}]",
+                f"今日微信编辑[CQ:at,qq={wechat}]",
+            ))
+            entry = self._day(day)
+            entry["daily_announcement"] = "sending"
+            try:
+                self._save()
+            except OSError:
+                entry.pop("daily_announcement")
+                raise
+            response = await api.send_group_msg(self.group_id, message)
+            entry["daily_announcement"] = "sent" if _data(response) is not None else "uncertain"
+            self._save()
 
     async def check_once(self, api, now):
         cfg = self._config()
@@ -423,6 +484,7 @@ class EditorDutyService:
         while True:
             try:
                 now = datetime.now(_TZ)
+                await self.announce_today(api, now)
                 target = (now.date(), self._recovery_generation)
                 if recovered != target and now.timestamp() >= recover_after:
                     recover_after = now.timestamp() + 60
