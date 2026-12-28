@@ -102,7 +102,10 @@ async def test_content_finds_unhelpfully_named_files_respects_scope_and_deduplic
     assert result.hits[0] in (paper, duplicate)
     assert result.hits[1] == answer
     shown = material_search.format_results(result)
-    assert "原文件" in shown
+    assert shown.splitlines()[1:3] == [
+        f"1. 📄 {result.hits[0].name}（标题 数字电子技术 试卷）",
+        "2. 📄 r0.txt（标题 数字电子技术 答案）",
+    ]
     assert "2023" not in shown and "上学期" not in shown and "A卷" not in shown
     assert result.records[answer].fields["year"][0]["quote"]
     topical = await material_search.search(filesvc, ctx, "时序逻辑", scope, ai)

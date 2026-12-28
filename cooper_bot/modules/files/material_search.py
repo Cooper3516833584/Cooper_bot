@@ -345,7 +345,7 @@ def format_results(result: SearchResults) -> str:
         name = _display(path.name, 66)
         title = entry.values("title") if entry is not None else ()
         if title and compact(title[0]) != compact(path.stem):
-            name = f"{_display(title[0], 55)}（原文件 {_display(path.name, 44)}）"
+            name = f"{name}（标题 {_display(title[0], 34)}）"
         location = ""
         if names[path.name.casefold()] > 1:
             parent = path.parent.relative_to(result.catalog.root).as_posix() if (
